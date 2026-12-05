@@ -2,21 +2,43 @@
   "name": "@cocreate/dns",
   "version": "1.0.0",
   "description": "Authoritative DNS resolution over UDP and TCP, backed by CoCreateDB and designed for distributed CoCreate servers.",
-  "keywords": ["cocreate", "dns", "authoritative-dns", "udp", "tcp", "dnssec", "geographic-routing", "distributed-systems"],
-  "publishConfig": { "access": "public" },
+  "keywords": [
+    "cocreate",
+    "dns",
+    "authoritative-dns",
+    "udp",
+    "tcp",
+    "dnssec",
+    "geographic-routing",
+    "distributed-systems"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "test": "node --test test/dns.test.js",
     "benchmark": "node test/dns/benchmark.js",
     "benchmark:load": "node test/dns/load.js",
     "benchmark:workers": "node test/dns/workers.js"
   },
-  "repository": { "type": "git", "url": "git+https://github.com/CoCreateJS/dns.git" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CoCreateJS/dns.git"
+  },
   "author": "CoCreate LLC",
   "license": "AGPL-3.0",
-  "bugs": { "url": "https://github.com/CoCreateJS/dns/issues" },
+  "bugs": {
+    "url": "https://github.com/CoCreateJS/dns/issues"
+  },
   "homepage": "https://CoCreateJS.com/docs/dns",
-  "funding": { "type": "GitHub Sponsors ❤", "url": "https://github.com/sponsors/CoCreateJS" },
+  "funding": {
+    "type": "GitHub Sponsors ❤",
+    "url": "https://github.com/sponsors/CoCreateJS"
+  },
   "type": "module",
   "main": "./src/index.js",
-  "exports": { ".": "./src/index.js", "./dns": "./src/dns.js" }
+  "exports": {
+    ".": "./src/index.js",
+    "./dns": "./src/dns.js"
+  }
 }
