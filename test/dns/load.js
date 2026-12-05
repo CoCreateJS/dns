@@ -12,7 +12,9 @@ function positiveInteger(value, label) {
     return number;
 }
 
-const recordLayout = process.env.DNS_LOAD_LAYOUT ?? 'zone';
+const requestedLayout = process.env.DNS_LOAD_LAYOUT ?? 'zone';
+const combinedRecords = requestedLayout === 'hostname-records-combined';
+const recordLayout = combinedRecords ? 'hostname-records' : requestedLayout;
 const profile = process.env.DNS_LOAD_PROFILE ?? 'mixed';
 if (!['mixed', 'routing', 'positive', 'nxdomain'].includes(profile)) throw Error('Invalid DNS load profile');
 const zones = positiveInteger(process.env.DNS_LOAD_ZONES ?? 250, 'DNS_LOAD_ZONES');
@@ -29,7 +31,8 @@ if (levels.some(level => level > samples)) throw Error('Concurrency must be at m
 
 const scenarios = [
     { name: 'positive', weight: profile === 'routing' ? 12 : 14, type: 1, rcode: 0, answers: rrsetSize, aa: true },
-    { name: 'nodata', weight: 3, type: 28, rcode: 0, answers: 0, aa: true },
+    { name: 'positive-aaaa', weight: profile === 'routing' ? 12 : 14, type: 28, rcode: 0, answers: rrsetSize, aa: true },
+    { name: 'nodata', weight: 3, type: 65, rcode: 0, answers: 0, aa: true },
     { name: 'nxdomain', weight: 2, type: 1, rcode: 3, answers: 0, aa: true },
     { name: 'refused', weight: 1, type: 1, rcode: 5, answers: 0, aa: false }
 ];
@@ -66,7 +69,7 @@ const persistence = directory ? await Disk.init({ directory, onIO(event) {
         writes.bytes += event.bytes;
     }
 } }) : false;
-const env = await fixture(['127.0.0.1'], recordLayout, persistence);
+const env = await fixture(['127.0.0.1'], recordLayout, persistence, { combined: combinedRecords });
 
 function residentMetrics() {
     global.gc?.();
@@ -99,20 +102,23 @@ async function updateProbe() {
         zone: { database, array: 'records' },
         hostname: { database: ownerName(0, database), array: 'A' },
         rrset: { database, array: 'www0' },
-        'hostname-type': { database, hostname: 'www0', array: 'A' }
+        'hostname-type': { database, hostname: 'www0', array: 'A' },
+        'hostname-records': { database, array: 'www0' }
     };
     const target = { ...recordScope, ...scopes[recordLayout] };
     const query = recordLayout === 'zone' ? { name: ownerName(0, database), type: 'A' }
-        : recordLayout === 'rrset' ? { type: 'A' } : {};
+        : recordLayout === 'rrset' ? { type: 'A' }
+            : recordLayout === 'hostname-records' ? { type: { $in: ['A'] } } : {};
     const read = await env.runtime.send({ ...target, execute: 'db.object.read', filter: { query, limit: 1 } });
     assert.equal(read.success, true, read.error?.join('; '));
     assert.ok(read.object.length);
-    const field = recordLayout === 'rrset' ? 'records.0.data' : 'data';
+    const field = recordLayout === 'rrset' ? 'records.0.data' : combinedRecords ? 'data.A' : 'data';
     const before = { ...writes };
     const update = await env.runtime.send({ ...target, execute: 'db.object.update',
         object: { uuid: read.object[0].uuid, $update: { $set: { [field]: '198.51.100.1' } } } });
     assert.equal(update.success, true, update.error?.join('; '));
-    assert.equal(recordLayout === 'rrset' ? update.object[0].records[0].data : update.object[0].data, '198.51.100.1');
+    assert.equal(recordLayout === 'rrset' ? update.object[0].records[0].data
+        : combinedRecords ? update.object[0].data.A : update.object[0].data, '198.51.100.1');
     await env.ready();
     if (persistence) await persistence.idle();
     return { responseBytes: Buffer.byteLength(JSON.stringify(update)),
@@ -144,7 +150,7 @@ async function measure(transport, concurrency) {
         const flags = response.readUInt16BE(2);
         assert.equal(flags & 0x020f, scenario.rcode, 'response code and TC flag');
         assert.equal(Boolean(flags & 0x0400), scenario.aa, 'AA flag');
-        assert.equal(response.readUInt16BE(6), scenario.answers, 'answer count');
+        assert.equal(response.readUInt16BE(6), scenario.answers, `answer count for ${scenario.name} ${packet.toString('hex')}`);
         assert.equal(response.readUInt16BE(8), scenario.authority ?? Number(scenario.aa && !scenario.answers), 'authority count');
         return elapsed;
     }
@@ -189,12 +195,16 @@ try {
                 { name: 'delegated.' + zone, type: 'NS', ttl: 60, data: 'ns.delegated.' + zone },
                 { name: 'ns.delegated.' + zone, type: 'A', ttl: 60, data: '192.0.2.53' }
             ] : []),
-            ...Array.from({ length: owners }, (_, j) => Array.from({ length: rrsetSize }, (_, k) => ({
-                name: ownerName(j, zone), type: 'A', ttl: 60, data: `192.0.2.${k + 1}`,
-                ...(geographicMetadata && {
-                    location: { type: 'Point', coordinates: [-84 + k / 4, 10 + k / 4] }, serverId: `server-${k}`
-                })
-            }))).flat()
+            ...Array.from({ length: owners }, (_, j) => Array.from({ length: rrsetSize }, (_, k) => {
+                const address = {
+                    name: ownerName(j, zone), type: 'A', ttl: 60, data: `192.0.2.${k + 1}`,
+                    serverId: `server-${k}`,
+                    ...(geographicMetadata && {
+                        location: { type: 'Point', coordinates: [-84 + k / 4, 10 + k / 4] }
+                    })
+                };
+                return [address, { ...address, type: 'AAAA', data: `2001:db8::${k + 1}` }];
+            }).flat()).flat()
         ]);
     }
     await env.ready();
@@ -208,7 +218,7 @@ try {
     }
     const update = await updateProbe();
     console.log(JSON.stringify({
-        node: process.version, recordLayout, profile, zones, addressOwnersPerZone: owners,
+        node: process.version, recordLayout: requestedLayout, profile, zones, addressOwnersPerZone: owners,
         rrsetSize, geographicMetadata, storageMode, resident, seedWrites, update,
         samplesPerPhase: samples, workload: Object.fromEntries(scenarios.map(item => [item.name, item.weight / mix.length])),
         results

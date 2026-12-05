@@ -7,17 +7,28 @@ const types = {
     NS: 2,
     CNAME: 5,
     SOA: 6,
+    HINFO: 13,
     PTR: 12,
+    RP: 17,
     MX: 15,
     TXT: 16,
+    CERT: 37,
     AAAA: 28,
     SRV: 33,
     NAPTR: 35,
     DNAME: 39,
     DS: 43,
     SSHFP: 44,
+    RRSIG: 46,
+    NSEC: 47,
     DNSKEY: 48,
+    NSEC3: 50,
+    NSEC3PARAM: 51,
     TLSA: 52,
+    SMIMEA: 53,
+    CDS: 59,
+    CDNSKEY: 60,
+    OPENPGPKEY: 61,
     OPT: 41,
     URI: 256,
     CAA: 257,
@@ -30,14 +41,30 @@ const names = Object.fromEntries(
 );
 
 const typeCode = type => typeof type === 'number' ? type
-    : /^TYPE[0-9]+$/i.test(type) ? Number(type.slice(4)) : types[type?.toUpperCase()];
+    : typeof type === 'string' && /^TYPE[0-9]+$/i.test(type) ? Number(type.slice(4))
+        : typeof type === 'string' && /^[0-9]+$/.test(type) ? Number(type)
+            : typeof type === 'string' ? types[type.toUpperCase()] : undefined;
 const isDataType = type => Number.isInteger(type) && type > 0 && type < 65535 &&
     type !== 41 && !(type >= 249 && type <= 255);
 
 function hex(value) {
     if (typeof value !== 'string' || !/^(?:[a-f0-9]{2})*$/i.test(value))
         throw Error('Invalid hexadecimal DNS data');
+    if (value.length > 131070) throw Error('DNS RDATA exceeds 65535 bytes');
     return Buffer.from(value, 'hex');
+}
+
+const typeNames = code => [...new Set([names[code], `TYPE${code}`, code, String(code)].filter(value => value !== undefined))];
+
+function typeValue(value, code) {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || Buffer.isBuffer(value)) return { found: false };
+    for (const name of typeNames(code)) if (Object.hasOwn(value, name)) return { found: true, value: value[name] };
+    for (const [name, child] of Object.entries(value)) if (typeCode(name) === code) return { found: true, value: child };
+    return { found: false };
+}
+
+function typeValues(value) {
+    return (Array.isArray(value) ? value : [value]).map(typeCode).filter(isDataType);
 }
 
 function characterString(w, value) {
@@ -61,6 +88,12 @@ function addressBytes(ip, family) {
     const bytes = Buffer.alloc(16);
     groups.forEach((group, i) => bytes.writeUInt16BE(parseInt(group, 16), i * 2));
     return bytes;
+}
+
+function addressKey(ip) {
+    const family = net.isIP(ip);
+    if (!family) return null;
+    return family === 4 ? `4:${ip}` : `6:${addressBytes(ip, 6).toString('hex')}`;
 }
 
 const serviceKeys = Object.freeze({
@@ -204,6 +237,183 @@ class Reader {
 
         return labels.join('.');
     }
+}
+
+function readCharacterString(reader) {
+    return reader.bytes(reader.u8()).toString('utf8');
+}
+
+function readTypeBitmap(reader, end) {
+    const types = [];
+    let previous = -1;
+    while (reader.offset < end) {
+        const window = reader.u8();
+        const length = reader.u8();
+        if (window <= previous || length < 1 || length > 32 || reader.offset + length > end)
+            throw Error('Invalid DNS type bitmap');
+        previous = window;
+        for (let octet = 0; octet < length; octet++) {
+            const byte = reader.u8();
+            for (let bit = 0; bit < 8; bit++) if (byte & (1 << (7 - bit))) types.push((window << 8) | (octet << 3) | bit);
+        }
+        if (!reader.buffer[reader.offset - 1]) throw Error('Non-canonical DNS type bitmap');
+    }
+    return types.map(code => names[code] ?? code);
+}
+
+function ipv6Text(bytes) {
+    const groups = Array.from({ length: 8 }, (_, i) => bytes.readUInt16BE(i * 2).toString(16));
+    let bestStart = -1, bestLength = 1;
+    for (let i = 0; i < groups.length;) {
+        if (groups[i] !== '0') { i++; continue; }
+        let end = i;
+        while (end < groups.length && groups[end] === '0') end++;
+        if (end - i > bestLength) { bestStart = i; bestLength = end - i; }
+        i = end;
+    }
+    if (bestStart < 0) return groups.join(':');
+    const left = groups.slice(0, bestStart).join(':');
+    const right = groups.slice(bestStart + bestLength).join(':');
+    return `${left}::${right}`;
+}
+
+function readServiceParams(reader, end) {
+    const params = {};
+    let previous = -1;
+    const namesByKey = Object.fromEntries(Object.entries(serviceKeys).map(([name, key]) => [key, name]));
+    while (reader.offset < end) {
+        const key = reader.u16();
+        const length = reader.u16();
+        const stop = reader.offset + length;
+        if (key <= previous || stop > end) throw Error('Invalid SVCB parameter');
+        previous = key;
+        const name = namesByKey[key] ?? String(key);
+        const payload = reader.bytes(length);
+        const value = new Reader(payload);
+        switch (key) {
+            case 0: {
+                if (!length || length % 2) throw Error('Invalid mandatory SVCB parameter');
+                const required = [];
+                while (value.offset < length) required.push(namesByKey[value.u16()] ?? String(payload.readUInt16BE(value.offset - 2)));
+                params[name] = required;
+                break;
+            }
+            case 1: {
+                const alpn = [];
+                while (value.offset < length) alpn.push(readCharacterString(value));
+                params[name] = alpn;
+                break;
+            }
+            case 2:
+                if (length) throw Error('Invalid no-default-alpn');
+                params[name] = true;
+                break;
+            case 3:
+                if (length !== 2) throw Error('Invalid SVCB port');
+                params[name] = value.u16();
+                break;
+            case 4:
+            case 6: {
+                const width = key === 4 ? 4 : 16;
+                if (!length || length % width) throw Error('Invalid SVCB address hints');
+                const values = [];
+                while (value.offset < length) {
+                    const address = value.bytes(width);
+                    values.push(key === 4 ? [...address].join('.') : ipv6Text(address));
+                }
+                params[name] = values;
+                break;
+            }
+            case 5: params[name] = payload.toString('base64'); break;
+            case 7: params[name] = payload.toString('utf8'); break;
+            default: params[name] = payload.toString('hex');
+        }
+    }
+    return params;
+}
+
+function decodeRdata(code, reader, end) {
+    const raw = () => reader.buffer.subarray(reader.offset, end).toString('hex');
+    const data = (() => {
+        switch (code) {
+            case 1: return [...reader.bytes(4)].join('.');
+            case 28: return ipv6Text(reader.bytes(16));
+            case 2: case 5: case 12: case 39: return reader.name(code !== 39);
+            case 6: return { mname: reader.name(), rname: reader.name(), serial: reader.u32(), refresh: reader.u32(), retry: reader.u32(), expire: reader.u32(), minimum: reader.u32() };
+            case 13: return { cpu: readCharacterString(reader), os: readCharacterString(reader) };
+            case 15: return { preference: reader.u16(), exchange: reader.name() };
+            case 16: {
+                const values = [];
+                while (reader.offset < end) values.push(readCharacterString(reader));
+                return values.length === 1 ? values[0] : values;
+            }
+            case 17: return { mbox: reader.name(false), txt: reader.name(false) };
+            case 33: return { priority: reader.u16(), weight: reader.u16(), port: reader.u16(), target: reader.name(false) };
+            case 35: return { order: reader.u16(), preference: reader.u16(), flags: readCharacterString(reader), services: readCharacterString(reader), regexp: readCharacterString(reader), replacement: reader.name(false) };
+            case 37: return { certType: reader.u16(), keyTag: reader.u16(), algorithm: reader.u8(), certificate: reader.bytes(end - reader.offset).toString('base64') };
+            case 43: case 59: return { keyTag: reader.u16(), algorithm: reader.u8(), digestType: reader.u8(), digest: reader.bytes(end - reader.offset).toString('hex') };
+            case 44: return { algorithm: reader.u8(), fingerprintType: reader.u8(), fingerprint: reader.bytes(end - reader.offset).toString('hex') };
+            case 46: return { typeCovered: names[reader.u16()] ?? reader.buffer.readUInt16BE(reader.offset - 2), algorithm: reader.u8(), labels: reader.u8(), originalTTL: reader.u32(), expiration: reader.u32(), inception: reader.u32(), keyTag: reader.u16(), signerName: reader.name(false), signature: reader.bytes(end - reader.offset).toString('base64') };
+            case 47: return { nextDomain: reader.name(false), types: readTypeBitmap(reader, end) };
+            case 48: case 60: return { flags: reader.u16(), protocol: reader.u8(), algorithm: reader.u8(), publicKey: reader.bytes(end - reader.offset).toString('base64') };
+            case 50: {
+                const hashAlgorithm = reader.u8(), flags = reader.u8(), iterations = reader.u16();
+                const salt = reader.bytes(reader.u8()).toString('hex');
+                const nextHashedOwnerName = base32hex(reader.bytes(reader.u8()));
+                return { hashAlgorithm, flags, iterations, salt, nextHashedOwnerName, types: readTypeBitmap(reader, end) };
+            }
+            case 51: {
+                const hashAlgorithm = reader.u8(), flags = reader.u8(), iterations = reader.u16();
+                return { hashAlgorithm, flags, iterations, salt: reader.bytes(reader.u8()).toString('hex') };
+            }
+            case 52: case 53: return { usage: reader.u8(), selector: reader.u8(), matchingType: reader.u8(), associationData: reader.bytes(end - reader.offset).toString('hex') };
+            case 61: return reader.bytes(end - reader.offset).toString('base64');
+            case 64: case 65: {
+                const priority = reader.u16();
+                const target = normalizeName(reader.name(false));
+                return { priority, target, params: readServiceParams(reader, end) };
+            }
+            case 256: return { priority: reader.u16(), weight: reader.u16(), target: reader.bytes(end - reader.offset).toString('utf8') };
+            case 257: {
+                const flags = reader.u8(), length = reader.u8();
+                return { flags, tag: reader.bytes(length).toString('ascii'), value: reader.bytes(end - reader.offset).toString('utf8') };
+            }
+            default: return undefined;
+        }
+    })();
+    if (data === undefined) {
+        const rdataHex = raw();
+        reader.offset = end;
+        return { rdataHex };
+    }
+    if (reader.offset !== end) throw Error('Unexpected DNS RDATA length');
+    return { data };
+}
+
+/** Decode a complete DNS message, retaining RFC 3597 RDATA for unstructured types. */
+export function decodeMessage(buffer) {
+    if (!Buffer.isBuffer(buffer) || buffer.length < 12 || buffer.length > 65535) throw Error('Invalid DNS message');
+    const reader = new Reader(buffer);
+    const id = reader.u16(), flags = reader.u16();
+    const counts = [reader.u16(), reader.u16(), reader.u16(), reader.u16()];
+    const questions = [];
+    for (let i = 0; i < counts[0]; i++) {
+        const name = normalizeName(reader.name()), code = reader.u16(), cls = reader.u16();
+        questions.push({ name, type: names[code] ?? code, typeCode: code, class: cls });
+    }
+    const sections = [];
+    for (let section = 1; section < counts.length; section++) {
+        const records = [];
+        for (let i = 0; i < counts[section]; i++) {
+            const name = normalizeName(reader.name()), code = reader.u16(), cls = reader.u16(), ttl = reader.u32(), length = reader.u16();
+            const end = reader.offset + length;
+            if (end > buffer.length) throw Error('Truncated DNS RDATA');
+            records.push({ name, type: names[code] ?? code, class: cls, ttl, ...decodeRdata(code, reader, end) });
+        }
+        sections.push(records);
+    }
+    if (reader.offset !== buffer.length) throw Error('Trailing DNS bytes');
+    return { id, flags, questions, answers: sections[0], authorities: sections[1], additionals: sections[2] };
 }
 
 // Binary writer
@@ -444,6 +654,11 @@ function record(w, rr) {
 
             break;
 
+        case 13:
+            characterString(w, d.cpu);
+            characterString(w, d.os);
+            break;
+
         // MX
         case 15:
             w.u16(d.preference);
@@ -453,6 +668,10 @@ function record(w, rr) {
         // TXT
         case 16:
             for (const value of Array.isArray(d) ? d : [d]) characterString(w, value);
+            break;
+        case 17:
+            w.name(d.mbox, false);
+            w.name(d.txt, false);
             break;
 
         // SRV
@@ -489,10 +708,17 @@ function record(w, rr) {
             break;
         case 39: w.name(d, false); break;
         case 43:
+        case 59:
             w.u16(d.keyTag);
             w.u8(d.algorithm);
             w.u8(d.digestType);
             w.bytes(hex(d.digest));
+            break;
+        case 37:
+            w.u16(d.certType);
+            w.u16(d.keyTag);
+            w.u8(d.algorithm);
+            w.bytes(d.certificateHex === undefined ? Buffer.from(d.certificate, 'base64') : hex(d.certificateHex));
             break;
         case 44:
             w.u8(d.algorithm);
@@ -500,16 +726,58 @@ function record(w, rr) {
             w.bytes(hex(d.fingerprint));
             break;
         case 48:
+        case 60:
             w.u16(d.flags);
             w.u8(d.protocol ?? 3);
             w.u8(d.algorithm);
             w.bytes(Buffer.from(d.publicKey, 'base64'));
             break;
+        case 46:
+            w.u16(typeCode(d.typeCovered));
+            w.u8(d.algorithm);
+            w.u8(d.labels);
+            w.u32(d.originalTTL);
+            w.u32(dnsTime(d.expiration));
+            w.u32(dnsTime(d.inception));
+            w.u16(d.keyTag);
+            w.name(d.signerName, false);
+            w.bytes(Buffer.from(d.signature, 'base64'));
+            break;
+        case 47:
+            w.name(d.nextDomain, false);
+            w.bytes(Buffer.from(typeBitmap(d.types ?? [])));
+            break;
+        case 50: {
+            const salt = hex(d.salt ?? '');
+            const next = base32hexBytes(d.nextHashedOwnerName);
+            w.u8(d.hashAlgorithm);
+            w.u8(d.flags ?? 0);
+            w.u16(d.iterations);
+            w.u8(salt.length);
+            w.bytes(salt);
+            w.u8(next.length);
+            w.bytes(next);
+            w.bytes(Buffer.from(typeBitmap(d.types ?? [])));
+            break;
+        }
+        case 51: {
+            const salt = hex(d.salt ?? '');
+            w.u8(d.hashAlgorithm);
+            w.u8(d.flags ?? 0);
+            w.u16(d.iterations);
+            w.u8(salt.length);
+            w.bytes(salt);
+            break;
+        }
         case 52:
+        case 53:
             w.u8(d.usage);
             w.u8(d.selector);
             w.u8(d.matchingType);
             w.bytes(hex(d.associationData));
+            break;
+        case 61:
+            w.bytes(Buffer.from(d, 'base64'));
             break;
         case 256:
             w.u16(d.priority);
@@ -610,6 +878,64 @@ export function encode(q, result = {}) {
 }
 
 const normalizeName = value => String(value).toLowerCase().replace(/\.$/, '') || '.';
+
+function dnsTime(value) {
+    if (Number.isInteger(value)) return value;
+    const text = String(value);
+    if (/^\d{14}$/.test(text)) {
+        const stamp = Date.UTC(Number(text.slice(0, 4)), Number(text.slice(4, 6)) - 1,
+            Number(text.slice(6, 8)), Number(text.slice(8, 10)), Number(text.slice(10, 12)), Number(text.slice(12)));
+        return stamp / 1000;
+    }
+    const stamp = Date.parse(text);
+    if (!Number.isFinite(stamp)) throw Error('Invalid DNSSEC time');
+    return Math.floor(stamp / 1000);
+}
+
+function typeBitmap(types) {
+    const windows = new Map();
+    for (const value of types) {
+        const code = typeCode(value);
+        if (!Number.isInteger(code) || code < 0 || code > 65535) throw Error('Invalid DNS type bitmap entry');
+        const window = code >>> 8;
+        const octet = (code & 255) >>> 3;
+        const entries = windows.get(window) ?? [];
+        entries[octet] = (entries[octet] ?? 0) | (1 << (7 - (code & 7)));
+        windows.set(window, entries);
+    }
+    return [...windows].sort(([a], [b]) => a - b).flatMap(([window, entries]) => {
+        const bytes = Buffer.from(entries);
+        return [window, bytes.length, ...bytes];
+    });
+}
+
+const base32hexAlphabet = '0123456789abcdefghijklmnopqrstuv';
+function base32hex(value) {
+    let bits = 0, accumulator = 0, output = '';
+    for (const byte of value) {
+        accumulator = (accumulator << 8) | byte;
+        bits += 8;
+        while (bits >= 5) { bits -= 5; output += base32hexAlphabet[(accumulator >>> bits) & 31]; }
+    }
+    if (bits) output += base32hexAlphabet[(accumulator << (5 - bits)) & 31];
+    return output;
+}
+
+function base32hexBytes(value) {
+    const text = String(value).toLowerCase().replace(/=+$/, '');
+    let bits = 0, accumulator = 0;
+    const output = [];
+    for (const char of text) {
+        const code = base32hexAlphabet.indexOf(char);
+        if (code < 0) throw Error('Invalid base32hex DNS data');
+        accumulator = (accumulator << 5) | code;
+        bits += 5;
+        if (bits >= 8) { bits -= 8; output.push((accumulator >>> bits) & 255); }
+    }
+    if (bits && (accumulator & ((1 << bits) - 1))) throw Error('Invalid base32hex padding bits');
+    return Buffer.from(output);
+}
+
 function domainData(record) {
     if (record.rdataHex === undefined) return normalizeName(record.data);
     const data = new Reader(hex(record.rdataHex));
@@ -698,7 +1024,7 @@ function hostnameRecords(read, scoped = false) {
         const databases = await read('database', {
             filter: { query: { name: { $in: candidates } }, limit: 0 } });
         const found = new Set(databases.map(database => database.name));
-        const hosted = await Promise.all(candidates.map(async owner => {
+        const hosted = await Promise.all(candidates.map(async (owner, index) => {
             if (!found.has(owner)) {
                 if (!catalogs.has(owner)) catalogs.set(owner, Promise.resolve([]));
                 return false;
@@ -866,6 +1192,99 @@ function rrsetRecords(read) {
     };
 }
 
+function recordObject(row, name, code) {
+    const key = typeValue(row.typeData ?? row.byType ?? row.recordsByType, code);
+    const mappedData = typeValue(row.data, code);
+    const mappedRdata = typeValue(row.rdataHex, code);
+    if (Array.isArray(row.type) && !key.found && !mappedData.found && !mappedRdata.found)
+        throw Error(`Combined ${names[code] ?? code} record requires type-specific data at ${name}`);
+    const record = { ...row, ...(key.found ? key.value : {}) };
+    for (const [field, value] of Object.entries(row)) {
+        const selected = typeValue(value, code);
+        if (selected.found) record[field] = selected.value;
+    }
+    delete record.typeData;
+    delete record.byType;
+    delete record.recordsByType;
+    record.name = name;
+    record.type = names[code] ?? code;
+    if (!Object.hasOwn(record, 'data') && !Object.hasOwn(record, 'rdataHex'))
+        throw Error(`Missing ${record.type} record data at ${name}`);
+    if (record.ttl !== undefined && (!Number.isInteger(record.ttl) || record.ttl < 0 || record.ttl > 0xffffffff))
+        throw Error(`Invalid ${record.type} TTL at ${name}`);
+    return record;
+}
+
+function hostnameArrayRecords(read) {
+    const cache = new Map();
+
+    async function rows(zone, name, codes, limit = 0) {
+        const key = JSON.stringify([zone, name, codes && [...new Set(codes)].sort(), limit]);
+        if (!cache.has(key)) {
+            const query = codes?.length
+                ? { type: { $in: [...new Set(codes.flatMap(typeNames))] } }
+                : undefined;
+            cache.set(key, read('object', {
+                database: zone,
+                array: relativeOwner(zone, name),
+                filter: { ...query && { query }, limit }
+            }));
+        }
+        return cache.get(key);
+    }
+
+    async function records(zone, name, codes) {
+        const selected = codes ? new Set(codes) : undefined;
+        const output = [];
+        for (const row of await rows(zone, name, codes)) {
+            const values = typeValues(row.type);
+            for (const code of new Set(values)) {
+                if (selected && !selected.has(code)) continue;
+                output.push(recordObject(row, name, code));
+            }
+        }
+        return output;
+    }
+
+    return {
+        discover: name => matchingDatabases(read, name),
+        rrset: async (zone, name, code) => records(zone, name, [code]),
+        async any(zone, name) {
+            const [row] = await rows(zone, name, undefined, 1);
+            return row && typeValues(row.type)[0];
+        },
+        async ownerExists(zone, name) {
+            if (zone === name || (await rows(zone, name, undefined, 1)).length) return true;
+            const owner = relativeOwner(zone, name);
+            if (owner === '@') {
+                const arrays = await read('array', { database: zone, filter: { limit: 0 } });
+                return arrays.some(({ name: child }) => child !== '@');
+            }
+            const escaped = owner.replace(/[^a-z0-9_-]/g, char => '\\' + char);
+            const children = await read('array', {
+                database: zone,
+                filter: { query: { name: { $regex: `\\.${escaped}$` } }, limit: 0 }
+            });
+            return children.length > 0;
+        },
+        async lookup(zone, name, owners, code) {
+            const queries = [];
+            if (code !== 255) queries.push(records(zone, name, code === 5 ? [5] : [code, 5]));
+            if (owners.length > 1) {
+                for (const owner of owners) {
+                    if (owner !== zone && !(owner === name && code === 2)) queries.push(records(zone, owner, [2]));
+                    if (owner !== name) queries.push(records(zone, owner, [39]));
+                }
+            }
+            return (await Promise.all(queries)).flat();
+        },
+        wildcard: (zone, name) => records(zone, name),
+        async glue(zone, names) {
+            return (await Promise.all(names.map(name => records(zone, name, [1, 28])))).flat();
+        }
+    };
+}
+
 function createResolver(server, config) {
     const scope = {
         organizationId: config.platformOrganizationId ?? config.organizationId ?? server.organizationId,
@@ -879,8 +1298,12 @@ function createResolver(server, config) {
         return envelope ? result : result[target];
     }
 
-    const storage = config.recordLayout === 'rrset' ? rrsetRecords(read)
-        : config.recordLayout === 'zone' || config.recordLayout === undefined ? zoneRecords(read) : undefined;
+    function createStorage() {
+        if (config.recordLayout === 'hostname-records' || config.recordLayout === undefined)
+            return hostnameArrayRecords(read);
+        if (config.recordLayout === 'rrset') return rrsetRecords(read);
+        if (config.recordLayout === 'zone') return zoneRecords(read);
+    }
 
     async function negative(records, zone, answers, rcode) {
         const [soa] = await records.rrset(zone, zone, 6);
@@ -910,7 +1333,7 @@ function createResolver(server, config) {
 
         if (typeof q.name !== 'string') return { rcode: 1 };
         let name = normalizeName(q.name);
-        const records = storage ?? hostnameRecords(read, config.recordLayout === 'hostname-type');
+        const records = createStorage() ?? hostnameRecords(read, config.recordLayout === 'hostname-type');
         const answers = [];
         const visited = new Set();
         for (let depth = 0; depth < 16; depth++) {
@@ -1059,9 +1482,10 @@ export async function DNS(server) {
     if (!server?.db?.execute) throw new TypeError('DNS requires server.db.execute');
     const local = await server.config?.get?.('dns');
     const remote = server.organizationId ? await server.config?.query?.('dns') : undefined;
-    const config = { enabled: false, address: ['0.0.0.0', '::'], port: 53,
+    const config = { enabled: true, address: ['0.0.0.0', '::'], port: 53,
         defaultTTL: 60, maxUdpSize: 1232, ...local, ...remote };
-    if (config.recordLayout !== undefined && !['zone', 'hostname', 'rrset', 'hostname-type'].includes(config.recordLayout))
+    if (server.isDNS === false) config.enabled = false;
+    if (config.recordLayout !== undefined && !['zone', 'hostname', 'rrset', 'hostname-type', 'hostname-records'].includes(config.recordLayout))
         throw Error('Invalid DNS record layout');
     const addresses = [config.addresses ?? config.address].flat();
     config.maxUdpSize = Number(config.maxUdpSize);
@@ -1077,13 +1501,32 @@ export async function DNS(server) {
             const subnet = request.clientSubnet;
             if (policy && subnet && !request.version) result.clientSubnet = { ...subnet, scope: 0 };
             const code = request.typeCode ?? typeCode(request.type);
-            if (!policy || (code !== 1 && code !== 28) || request.dnssec || !result.answers?.length)
+            if ((code !== 1 && code !== 28) || request.dnssec || !result.answers?.length)
                 return result;
             const candidates = result.answers.filter(rr => typeCode(rr.type) === code);
             if (!candidates.length) return result;
-            const selected = await policy.call(server, { request, client, records: candidates.slice() });
-            if (selected === undefined) return result;
-            if (!Array.isArray(selected) || !selected.length || selected.some(rr => !candidates.includes(rr)))
+
+            // DNS-only and proxying nodes route application connections elsewhere.
+            // Their own address must not be offered as an application destination.
+            const excludesSelf = server.state?.isDNS ||
+                (server.isProxy !== false && server.state?.isProxy);
+            const ownAddress = excludesSelf ? addressKey(server.ip) : null;
+            const eligible = ownAddress
+                ? candidates.filter(rr => addressKey(rr.data) !== ownAddress)
+                : candidates;
+            if (!eligible.length) throw Error('DNS has no eligible application addresses');
+
+            const selected = policy
+                ? await policy.call(server, { request, client, records: eligible.slice() })
+                : undefined;
+            if (selected === undefined) {
+                if (ownAddress) {
+                    const keep = new Set(eligible);
+                    result.answers = result.answers.filter(rr => typeCode(rr.type) !== code || keep.has(rr));
+                }
+                return result;
+            }
+            if (!Array.isArray(selected) || !selected.length || selected.some(rr => !eligible.includes(rr)))
                 throw Error('DNS policy must return a nonempty subset of the address RRset');
             const keep = new Set(selected);
             result.answers = result.answers.filter(rr => typeCode(rr.type) !== code || keep.has(rr));
@@ -1158,6 +1601,8 @@ export async function DNS(server) {
         start, stop, resolve, decode,
         encode(response, result) { return encode(response.question ?? response, result ?? response); }
     };
+    (server.shutdownHandlers ??= new Set()).add(() => api.stop());
+    if (server.isDNS !== false) await start();
     return api;
 }
 

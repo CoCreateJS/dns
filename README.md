@@ -1,430 +1,311 @@
 # CoCreate DNS
 
-CoCreate DNS is the authoritative DNS service extracted from CoCreate Cluster. It parses DNS wire messages, resolves records through CoCreateDB, and responds over UDP and TCP. The module consumes the shared CoCreate Server context; it does not create its own database, process manager, or distributed transport.
+CoCreate DNS is a **distributed, database-driven authoritative DNS engine and DNS-stage application traffic placement layer**. Use it directly with a database adapter, or deploy it through CoCreate Server and Cluster as DNS-serving infrastructure that can scale with CoCreate Autoscaler. A cluster can be dedicated to DNS, combine DNS and application workloads, or run a broader set of services.
+
+Traditional authoritative DNS answers from zone data. CoCreate DNS also supports choosing which eligible destinations to return. A DNS node may return its own address, another node's address, or multiple addresses. The client then connects directly to the selected application node. The destination may be part of the same CoCreate cluster or any other infrastructure.
+
+## Key capabilities
+
+- **Distributed authoritative DNS:** deploy one DNS node or a CoCreate Cluster of DNS-serving nodes backed by CoCreateDB's distributed data capabilities.
+- **Horizontal, automatic scaling:** use CoCreate Server, Cluster, and Autoscaler to deploy and scale DNS-serving nodes. Those nodes may be dedicated to DNS or also serve applications, databases, and other services.
+- **GeoDNS inputs:** the selection hook receives the client address and decoded EDNS Client Subnet information, and records can carry geographic metadata.
+- **Application traffic placement:** choose among addresses already present in the authoritative A or AAAA answer.
+- **Dynamic routing policy:** select destinations using location, health, capacity, eligibility, or custom metadata made available to the hook.
+- **Direct client connectivity:** DNS returns one or more application IP addresses; the client opens its application connection to a returned address.
+- **Database-driven records:** zones and records are ordinary CoCreateDB data, managed with standard CRUD operations.
+- **UDP and TCP authoritative service:** supports DNS message handling, EDNS, truncation, TCP fallback, referrals, glue, negative answers, and common record types.
+
+CoCreate DNS is the authoritative DNS and destination-selection part of this system. CoCreateDB supplies distributed record storage; CoCreate Server and Cluster provide the server and cluster runtime; Autoscaler manages infrastructure scaling. Together, these modules can form an automatically scaling DNS cluster, whether DNS is the cluster's sole workload or shares each node with applications and other services. Routing policy can use the records and infrastructure information available to the deployment. See [Infrastructure integration](#infrastructure-integration) and [Routing and GeoDNS](#routing-and-geodns).
+
+## Distributed DNS architecture
+
+Each CoCreate Server worker initializes DNS and starts the shared UDP and TCP listeners, so queries can be resolved by any worker. In single-process mode, the primary also serves as the worker and starts DNS itself. CoCreateDB provides distributed storage and data synchronization; CoCreate Cluster supplies the clustered server runtime and CoCreate Socket networking used by the wider CoCreate deployment. Multiple DNS nodes can therefore answer from the distributed DNS data. CoCreate DNS does not need to forward each query through a central resolver node.
+
+```text
+                         ┌──────────────────────────┐
+Client ── DNS query ───► │ CoCreate DNS node A      │
+                         │ authoritative resolution │
+                         └────────────┬─────────────┘
+                                      │ CoCreateDB read
+                         ┌────────────▼─────────────┐
+                         │ storage=dns, zone data   │
+                         └──────────────────────────┘
+
+       CoCreateDB distributes zone data to DNS-serving nodes.
+```
+
+A CoCreate deployment can distribute nodes across geographic regions, availability zones, cloud providers, dedicated servers, and independently managed infrastructure. Scale DNS capacity by adding DNS-serving nodes. Scale application capacity by adding application destinations. A cluster may do both with the same nodes or use dedicated DNS nodes to direct traffic to a separate application fleet.
+
+### Choose the role of each node
+
+The CoCreate Server and Cluster primitives stay the same; deployment configuration and enabled services determine what a cluster does:
+
+| Deployment | Node behavior |
+| --- | --- |
+| DNS cluster | Nodes run authoritative DNS and the supporting database, cluster, scaling, monitoring, and operational services needed for the deployment. DNS can be the cluster's sole application workload. |
+| DNS and application cluster | Each node can answer DNS and serve application requests. When eligible, the DNS policy can return that node's IP address. |
+| DNS routing cluster | DNS nodes answer queries and select destinations on other nodes, without carrying the clients' application traffic. |
+| Full service node | A node can combine DNS, application services, a database, and other enabled CoCreate services. |
+
+These roles can be combined or changed as the deployment evolves. A DNS cluster does not have to serve applications, and a CoCreate Server used for DNS does not become a different kind of server.
+
+## DNS-based application load balancing
+
+DNS-based placement happens while the client resolves a hostname, before it establishes an application connection. For a positive A or AAAA response, `server.selectDnsRecords` may choose a nonempty subset of the address records already found in CoCreateDB. It can retain this DNS node's address when it is also an eligible application destination, choose another node's address, or return multiple eligible addresses. CoCreate DNS does not add addresses that are absent from the authoritative answer.
+
+```text
+                 DNS Query
+Client ─────────────────────────► CoCreate DNS Node
+                                           │
+                                  Destination Selection
+                                           │
+Client ◄──────────────────────── Selected IP address(es)
+  │
+  │       Direct application connection
+  └─────────────────────────────► Selected Application Node(s)
+```
+
+A DNS node can return its own IP when that node also serves the application and is eligible, another node's IP when policy prefers that destination, or several records when multiple choices are appropriate. The client uses DNS results to connect directly to the selected application destination; application traffic is not proxied through the DNS node. A cluster dedicated to DNS can use this pattern to provide DNS and traffic placement without hosting the destination applications itself.
+
+This placement can reduce intermediary bandwidth, CPU, memory, infrastructure cost, and network hops when it replaces application-level proxying. Each DNS-serving node can make the selection decision, using the distributed DNS records and infrastructure information available to the deployment. DNS caching means a decision is not reconsidered for every application request: clients and recursive resolvers may reuse an answer until its TTL expires, and some clients may cache longer. Choose TTLs and destination eligibility policies with that behavior in mind. DNS answers are not a substitute for application health checks or connection retry handling.
+
+`server.isDNS` and `server.isProxy` are optional feature configuration: each is enabled unless explicitly `false`. `server.isDNS = false` disables DNS listeners on that process. `server.isProxy = false` disables TCP proxy behavior and its telemetry policy. These settings are separate from the dynamic `server.state.isDNS` and `server.state.isProxy` flags. State can change them with `await server.state.dns(true)` and `await server.state.proxy(true)`. When dynamic state marks a node DNS-only or actively proxying, CoCreate DNS removes that node's own IP from A and AAAA application answers, then applies any `server.selectDnsRecords` hook to the remaining records. The primary publishes configured properties and dynamic State separately so TCP forwarding can avoid DNS-only destinations and proxy-to-proxy loops.
+
+```js
+server.isDNS = false;
+server.isProxy = false;
+
+// Dynamic state may be changed by Cluster State or operational controls.
+server.state.isDNS = false;
+server.state.isProxy = false;
+```
+
+### Routing and GeoDNS
+
+Install a selector on the shared CoCreate Server context. The hook receives the DNS `request`, resolver `client`, and authoritative `records`. In a CoCreate Server deployment, the selector can use the services and distributed data available to that node:
+
+```js
+server.selectDnsRecords = ({ request, client, records }) => {
+    const clientLocation = lookupClientLocation({
+        address: client?.address,
+        subnet: request.clientSubnet
+    });
+    const selected = rankEligibleDestinations(records, {
+        clientLocation,
+        serverInventory,
+        capacityMetrics
+    });
+    return selected.length ? selected : undefined;
+};
+```
+
+`lookupClientLocation` and `rankEligibleDestinations` above represent the deployment's routing policy. The policy may use geographic proximity, availability, capacity, server eligibility, region, provider, or custom record metadata, including inventory or telemetry exposed by CoCreate services. If it returns `undefined`, DNS keeps the full answer. A selector must return a nonempty subset of the supplied records; returning an empty list or adding another record produces `SERVFAIL`. Selection applies to positive A and AAAA responses and is bypassed for DNSSEC-OK requests.
+
+CoCreate DNS parses EDNS Client Subnet and passes it to the selector. Routing policy can draw on geographic data, server inventory, and telemetry available in the deployed stack. Coordinates and other routing fields can also be stored on DNS record objects. The same selection mechanism works whether the DNS node also serves applications or only directs clients to other nodes.
+
+## Infrastructure integration
+
+- **CoCreate DNS** handles authoritative UDP/TCP queries, reads zone records, and applies the configured A/AAAA selection policy.
+- **CoCreateDB** stores and distributes authoritative zone data as ordinary records in the `dns` storage. DNS uses standard reads; record changes use standard database operations.
+- **CoCreate Cluster** provides the server/worker lifecycle, cluster orchestration, and CoCreate Socket mesh communication used by the deployment. A managed cluster can be dedicated to DNS, run DNS and applications together, or include additional services.
+- **CoCreate Server** composes CoCreateDB, Cluster, DNS, Autoscaler, and the other enabled services. Worker processes initialize DNS, and Node's shared cluster handles distribute queries across workers. In single-process mode, the primary owns that worker role.
+- **CoCreate Autoscaler** uses cluster configuration, server inventory, telemetry, capacity thresholds, and geographic/provider information to scale the managed infrastructure. DNS-serving nodes can therefore scale as part of the cluster. Routing decisions use the DNS records and selection policy available to those nodes; update records or routing inputs as required by the deployment's lifecycle.
+
+Together these modules support a distributed, auto-scaling DNS deployment. You can dedicate a cluster to DNS or combine DNS with application, database, notification, user, cron, and other workloads as needed. The DNS role and the application role are deployment choices on the same server infrastructure, not separate product boundaries.
+
+## Database-driven DNS
+
+The default schema uses standard CoCreateDB roots with one database per zone and one array per relative owner name. Each record is a regular database object.
+
+```text
+dns
+└── cocreate.io                 database (zone)
+    ├── @                       array (zone apex)
+    │   ├── SOA
+    │   ├── NS
+    │   └── A
+    ├── app                     array (app.cocreate.io)
+    │   ├── A
+    │   ├── AAAA
+    │   └── HTTPS
+    └── www                     array (www.cocreate.io)
+        └── CNAME
+```
+
+Use lowercase zone and owner names without trailing dots. Store the apex in `@`, wildcard owners as `*` or `*.api`, and nested owners as relative names such as `dev.api`. Store internationalized names in ASCII IDNA form. Each zone should include an apex SOA and NS set. The resolver selects the most specific authoritative zone and scopes owner and empty-nonterminal checks to that zone.
+
+A single A record is a normal object:
+
+```json
+{ "type": "A", "ttl": 60, "data": "192.0.2.10", "serverId": "region-east-1" }
+```
+
+A combined A/AAAA object can keep shared destination metadata while storing each family and TTL independently:
+
+```json
+{
+  "type": ["A", "AAAA"],
+  "ttl": { "A": 30, "AAAA": 30 },
+  "data": { "A": "192.0.2.10", "AAAA": "2001:db8::10" },
+  "serverId": "region-east-1",
+  "region": "us-east"
+}
+```
+
+The `type` membership query can match either a scalar type or an array-valued type. DNS separates combined records into individual resource records before applying the selector and encoding the answer. Standard CRUD operations can create, query, update, and delete records:
+
+```js
+const owner = {
+    organizationId,
+    storage: 'dns',
+    database: 'cocreate.io',
+    array: 'app'
+};
+
+await server.db.execute({
+    ...owner,
+    execute: 'db.object.create',
+    object: {
+        type: ['A', 'AAAA'],
+        ttl: { A: 30, AAAA: 30 },
+        data: { A: '192.0.2.10', AAAA: '2001:db8::10' },
+        serverId: 'region-east-1',
+        region: 'us-east'
+    }
+});
+
+const result = await server.db.execute({
+    ...owner,
+    execute: 'db.object.read',
+    filter: { query: { type: { $in: ['A', 'AAAA'] } } }
+});
+```
+
+Records can be changed independently with `db.object.update` and removed with `db.object.delete`. Changes are visible according to CoCreateDB's persistence and synchronization behavior; DNS itself does not propagate updates between independent databases.
+
+## DNS record support
+
+The query type determines which type values DNS filters for in the owner array. Mnemonic names, decimal strings, numeric codes, and `TYPE<number>` identifiers are accepted. Common records include A, AAAA, CNAME, DNAME, NS, PTR, SOA, MX, TXT, SRV, CAA, URI, and NAPTR. HTTPS and SVCB records are supported, along with DNSSEC records such as DS, DNSKEY, RRSIG, NSEC, NSEC3, and their related types.
+
+Structured codecs cover these common formats. Other ordinary resource record types can be stored with the numeric code or `TYPE<number>` and complete RFC 3597 wire data in `rdataHex`. This allows unknown and future record types to be returned without adding a dedicated structured codec. Embedded domain names in raw RDATA must use uncompressed wire names.
+
+`ANY` returns a matching RRset. AXFR and IXFR are refused. The service can serve stored DNSSEC records; it does not sign zones or generate DNSSEC proofs. See [record data formats](docs/record-types.md) for codec-specific fields.
 
 ## Installation and initialization
 
-Install `@cocreate/dns` in a CoCreate Server deployment:
+CoCreate DNS can be used as a module with a database adapter, or as part of the integrated CoCreate Server and Cluster stack. Install the package in a CoCreate Server project:
 
 ```sh
 npm install @cocreate/dns
 ```
 
-The default export follows the CoCreate module initializer convention. Initialize it after `server.db`, `server.config`, and `server.organizationId` are available:
+CoCreate Server initializes the package in each worker after `server.db`, `server.config`, and `server.organizationId` are ready. Initialization opens the listeners automatically; in single-process mode, the primary is also the worker. For a custom bootstrap, initialize it after the same server context is ready:
 
 ```js
 import DNS from '@cocreate/dns';
 
 server.dns = await DNS.init(server);
-if (server.isPrimary) await server.dns.start();
 ```
 
-CoCreate Server performs this initialization on the primary process. DNS starts only when `dns.enabled` is true. The primary owns the UDP and TCP listeners, including single-process deployments. Cluster shutdown stops `server.dns` through the existing primary shutdown path.
-
-The package also exports `DNS` as a named initializer and the standalone `decode` and `encode` wire helpers from `@cocreate/dns/dns` (and from the package root).
-
-| Method | Result |
-| --- | --- |
-| `start()` | Starts configured listeners and returns the API. If a bind fails, it closes listeners opened during that attempt. |
-| `stop()` | Closes the listeners and active TCP connections. Safe to call repeatedly. |
-| `decode(buffer)` | Parses one DNS query and exposes its header, question, and EDNS information. Throws for malformed packets. |
-| `resolve(request, client)` | Returns `rcode`, `aa`, and the applicable `answers`, `authorities`, and `additionals`. `client` can supply the resolver address. |
-| `encode({ question, ...result })` | Encodes the response as a DNS message. Set `transport: 'tcp'` to use the TCP message limit. The transport adds the length prefix. |
-
-Example configuration in CoCreate Config:
+DNS is enabled by default; set `server.isDNS = false` or `dns.enabled = false` to disable the listener. Example CoCreate Config:
 
 ```js
-dns: {
+{
+  dns: {
     enabled: true,
     addresses: ['0.0.0.0', '::'],
     port: 53,
     platformOrganizationId: 'platform-organization-id',
     defaultTTL: 60,
     maxUdpSize: 1232
+  }
 }
 ```
 
-The listeners are disabled by default. The organization defaults to the server organization. `address` also accepts a single address or list. `defaultTTL` applies on the wire when a stored row omits its TTL. A row with an explicit TTL, including zero, keeps it. Config records returned by `server.config.query('dns')` override local values.
+`addresses` accepts one IP address or a list; `address` is accepted as an alias. `platformOrganizationId` selects the organization that owns DNS data and defaults to the server organization. Local DNS config is merged with `server.config.query('dns')`, whose returned values take precedence. `defaultTTL` is used only when a record has no TTL; an explicit value of zero is retained. `maxUdpSize` controls the advertised UDP response size and must be from 512 through 65507 bytes.
 
-## ServerDB storage
+### Use CoCreate DNS with another database
 
-Use the platform organization, the `dns` storage, one database per zone, and the `records` array. Store lowercase owner names and database names without the trailing dot. The root name is stored as `.`. Store internationalized hostnames in ASCII IDNA form. Each zone should contain an apex SOA and apex NS RRset.
+The initializer depends on the `server.db.execute` interface, not on a concrete database class. To use another database, provide an adapter that translates DNS's read envelopes into that database's queries and maps its results into the expected response shape. With the default `hostname-records` layout, the adapter handles `db.database.read` responses as `{ success, database }`, `db.object.read` as `{ success, object }`, and `db.array.read` as `{ success, array }`. Keep the ordinary CoCreateDB hierarchy and query semantics, or provide a compatible mapping for them.
 
-```json
-{ "name": "app.example.com", "type": "A", "ttl": 60, "data": "192.0.2.10" }
-```
+```js
+import { DNS } from '@cocreate/dns';
 
-`db.database.read` finds the matching database names within `dns` using a filter over the query name and its suffixes. The resolver chooses the most specific match. A positive answer normally uses one more `db.object.read` to retrieve its RRset and check for delegation or DNAME on the path. Negative paths use owner existence checks, including a suffix query on the owner-name index for empty non-terminals. ServerDB owns persistence and indexing.
-
-### Relative hostname arrays with grouped RRsets
-
-Set `dns.recordLayout: 'rrset'` to use `dns → zone database → relative
-owner array → RRset object`. The zone apex uses `@`, wildcards use
-`*` or a relative name such as `*.api`, and deeper names use arrays such as
-`dev.api`. The zone database determines authority. Type names are canonical,
-with `TYPE<number>` for types without a mnemonic in the codec. Store one
-object per owner and type:
-
-```json
-{
-  "type": "A",
-  "ttl": 60,
-  "records": [
-    {
-      "data": "192.0.2.10",
-      "location": { "type": "Point", "coordinates": [-74.006, 40.7128] },
-      "serverId": "east"
+const serverContext = {
+    organizationId: 'dns-service',
+    db: {
+        execute: request => myDatabaseAdapter.execute(request)
     },
-    {
-      "data": "192.0.2.20",
-      "location": { "type": "Point", "coordinates": [-84.0907, 9.9281] },
-      "serverId": "south"
+    config: {
+        get: async key => key === 'dns' ? {
+            enabled: true,
+            addresses: ['0.0.0.0', '::'],
+            port: 53
+        } : undefined
     }
-  ]
-}
+};
+
+const dns = await DNS(serverContext);
+await dns.start();
 ```
 
-Values can carry `data` or `rdataHex` and per-record metadata. DNS copies
-the RRset TTL to each wire record. Duplicate RRset objects and invalid
-RRsets return `SERVFAIL` when encountered. The resolver checks NS and DNAME
-on the owner path and can combine the requested type with CNAME and NS
-in a single query of the requested owner array. Negative answers use the
-zone's SOA, and descendant lookups stay within the zone's array catalog.
+The adapter can connect to a single database or a distributed database deployment. DNS uses the same query interface in either case; the underlying database and server deployment determine how records are stored, distributed, and made available to DNS nodes.
 
-The routing hook receives each address value and its metadata. The current
-CoCreateDB planner has scalar, range and set operators. We found no native
-proximity operator in this checkout. A routing policy can rank an already
-eligible set using a client location and the stored coordinates. For large
-inventories or frequently changing eligibility, use independently stored
-candidate rows or the server inventory to narrow by indexed region or
-eligibility fields before computing proximity.
+## Usage examples
 
-### Hostname databases and type arrays
-
-Set `dns.recordLayout: 'hostname'` to try the alternative layout. A database
-name is a normalized DNS owner such as `www.example.com`. Each array is a
-canonical record type such as `A`, `CNAME`, or `TYPE65280`. A row contains
-`ttl` and either `data` or `rdataHex`. DNS derives the owner and type from
-the database and array names. The exact RRset read is:
+### Resolve a query in-process
 
 ```js
-await server.db.execute({
-    execute: 'db.object.read',
-    organizationId,
-    storage: 'dns',
-    database: 'www.example.com',
-    array: 'A',
-    filter: { limit: 0 }
-});
+import { DNS, decode } from '@cocreate/dns';
+
+const dns = await DNS(server);
+const question = decode(queryPacket);
+const result = await dns.resolve(question, { address: '203.0.113.25' });
 ```
 
-An SOA array declares a zone apex. The most specific ancestor with an SOA
-array supplies the zone. For records that share a hostname and type across
-the parent and child zones, such as their respective NS sets, tag each row
-with its `zone` so the resolver can select the intended set. A missing or
-empty type array still requires DNS to distinguish a missing owner from an
-existing owner or empty non-terminal. Keep the TTL consistent within each
-RRset. The default `zone` layout uses the `records` array and can be selected
-explicitly with `dns.recordLayout: 'zone'`.
+### Run listeners
 
-### Relative hostnames with type arrays
+Initializing CoCreate DNS opens UDP and TCP listeners on the configured addresses and port unless `server.isDNS` or `dns.enabled` is explicitly `false`. TCP uses DNS two-byte message framing and supports pipelined requests. `start()` is safe to call again. `stop()` closes listeners and active connections and can be called repeatedly. The module registers its own shutdown cleanup. CoCreate Server initializes DNS inside each worker; in single-process mode, the primary also serves as a worker.
 
-Set `dns.recordLayout: 'hostname-type'` for
-`dns → zone database → relative hostname → type array → individual record`.
-Configure a `hostname` root under `database` and set the `array` root's
-parent to `hostname` in the DNS organization. The other root links remain
-the standard CoCreateDB links. The benchmark sets this hierarchy in a
-fresh organization. The setting applies to the organization's roots, so
-an existing standard hierarchy needs its own migration plan.
+For address selection, set `server.selectDnsRecords` on the shared server context. A policy should return only currently eligible records already in `records`; return `undefined` when it has no preference and the full RRset is safe to return.
 
-Use `@` for the zone apex and relative names such as `api`, `dev.api`,
-or `*.api` elsewhere. A type array uses a canonical name such as `A`,
-`AAAA`, or `TYPE65280`. Each object carries its own `ttl`, data, and
-optional routing metadata. The record read derives the full owner and type
-from the path:
+## API reference
 
-```js
-await server.db.execute({
-    execute: 'db.object.read',
-    organizationId,
-    storage: 'dns',
-    database: 'cocreate.io',
-    hostname: 'api',
-    array: 'A',
-    filter: { limit: 0 }
-});
-```
+The default export is `{ init: DNS }`. The package root exports the named `DNS` initializer, `decode`, `decodeMessage`, and `encode`. The `@cocreate/dns/dns` subpath exports the wire helpers and DNS implementation.
 
-The resolver checks the array catalogs for NS and DNAME on the owner path.
-It uses `db.hostname.read` inside the zone for descendant checks on
-negative queries. The object read for a matching RRset has no owner or
-type predicate. Each record remains independently writable.
-
-| Structured type | `data` |
+| API | Purpose |
 | --- | --- |
-| A, AAAA, CNAME, DNAME, NS, PTR | Address or domain name string |
-| TXT | String or list of strings. Each string is limited to 255 UTF-8 bytes. |
-| SOA | `mname`, `rname`, `serial`, `refresh`, `retry`, `expire`, `minimum` |
-| MX, SRV | MX uses `preference`, `exchange`. SRV uses `priority`, `weight`, `port`, `target`. |
-| CAA, URI | CAA uses `flags`, `tag`, `value`. URI uses `priority`, `weight`, `target`. |
-| SVCB, HTTPS | `priority`, `target`, `params`. ALPN and address hints use arrays, ECH uses base64, and unknown numeric parameters use hex. |
-| DS | `keyTag`, `algorithm`, `digestType`, `digest` (hex) |
-| DNSKEY | `flags`, `protocol` (defaults to 3), `algorithm`, `publicKey` (base64) |
-| SSHFP, TLSA | SSHFP uses `algorithm`, `fingerprintType`, `fingerprint` (hex). TLSA uses `usage`, `selector`, `matchingType`, `associationData` (hex). |
-| NAPTR | `order`, `preference`, `flags`, `services`, `regexp`, `replacement` |
+| `DNS(server)` | Named initializer: attach the shared CoCreate Server context and return the service API. |
+| `default.init(server)` | Default export initializer with the same behavior as `DNS(server)`. |
+| `dns.start()` | Bind enabled UDP and TCP listeners; safe to call repeatedly. |
+| `dns.stop()` | Close listeners and active TCP connections. |
+| `dns.resolve(request, client)` | Resolve a decoded request; returns `rcode`, `aa`, and applicable answer, authority, and additional sections. |
+| `decode(buffer)` | Decode one DNS query, including EDNS and Client Subnet information. |
+| `decodeMessage(buffer)` | Decode a complete DNS message and its answer sections; unknown RDATA is exposed as hex. |
+| `encode(question, result)` | Encode a DNS response. Pass `transport: 'tcp'` for the TCP size limit; the TCP listener adds the frame. |
 
-For other data types, store a numeric code or `TYPE<number>` and a hex string containing complete RFC 3597 RDATA. Encode embedded domain names in that RDATA without compression pointers.
+The error event `dnsError` is emitted on the server context when a query fails during resolution, encoding, or transport handling.
 
-```json
-{ "name": "app.example.com", "type": "TYPE65280", "ttl": 60, "rdataHex": "0102aabb" }
-```
+## Performance
 
-`OPT` belongs to the message. `ANY` selects one RRset. The service refuses AXFR and IXFR. It can answer explicit queries for stored DNSSEC record types. Zone signing and generation of DNSSEC proofs require separate functionality.
+The verified hierarchy comparison ran on Node 24.18.0 with 100 zones, 16 address owners per zone, 300 queries per transport/concurrency, mixed A/AAAA, NODATA, NXDOMAIN, and REFUSED traffic, and in-memory CoCreateDB. Across two matched runs at concurrency 16, the standard owner-array layout measured about **1,055 UDP queries/s** (p95 **32–35 ms**) and **704 TCP queries/s** (p95 **39 ms**). A positive mixed-workload request used about **4.34 CoCreateDB calls/query**. These results demonstrate local resolution and indexed filtering at this fixture size; they do not predict production capacity or establish parity with the legacy zone layout.
 
-## Record selection
+Detailed methodology, historical comparisons, memory/tree counts, persistence trials, and reproduction commands are in [benchmark notes](docs/benchmarks.md). DNS nodes can scale independently, and lightweight DNS-stage placement avoids proxying application payloads through those nodes. Actual capacity depends on CoCreateDB, hardware, network, record count, and workload.
 
-Queries use static records by default. A server can provide `selectDnsRecords({ request, client, records })` to choose a nonempty subset of a positive A or AAAA answer using its own routing data. Return `undefined` to keep the full RRset. The hook sees the resolver address and any decoded EDNS Client Subnet prefix. It is bypassed for queries with the DNSSEC OK bit set.
+## Testing and development
 
-## Validation and benchmark
-
-Run from the CoCreateJS workspace with `modules/db` checked out alongside `modules/dns`:
+From the CoCreateJS workspace with `modules/db` and `modules/dns` checked out:
 
 ```sh
 npm test
 npm run benchmark
 npm run benchmark:load
+DNS_COMPARE_RUNS=3 npm run benchmark:hierarchy
 DNS_LOAD_WORKERS=2 npm run benchmark:workers
 ```
 
-The test uses an isolated ServerDB runtime and loopback UDP/TCP sockets on IPv4 and IPv6. With `dig` installed it checks every structured type, an opaque private-use record, and automatic UDP-to-TCP fallback. The suite also covers nested zones, CNAME chains, DNAME, wildcard and empty non-terminal handling, referrals with glue, negative caching, malformed packets, EDNS, and listener restart after a bind failure.
+The tests use an isolated CoCreateDB runtime and loopback IPv4/IPv6 UDP and TCP sockets. They cover the supported storage layouts, combined/scalar/numeric types, structured and raw RDATA, zone delegation, CNAME/DNAME, wildcard and negative answers, EDNS, truncation, listener lifecycle, and `dig` interoperability when available. The benchmark runners are comparative local tools; the worker harness starts independent DNS processes and databases and does not measure shared-database replication.
 
-The wire checks verify that an existing owner without the requested type returns
-`NOERROR` with no answers, a missing owner inside the zone returns `NXDOMAIN`,
-an unhosted zone returns `REFUSED`, and a failed zone or record read returns
-`SERVFAIL`. UDP and TCP produce the same responses for those cases. An RRset
-that fits the UDP budget is included in full. One byte over the budget sets
-the truncation flag and leaves the complete RRset available over TCP.
+## License
 
-One run on Node 24.18.0 measured about **318,000 decodes/s** and **113,000 encodes/s** for a single A query and response. Each row below shows **operations/s / p95 ms**. The benchmark uses 320 samples per phase, one in-memory record per zone, fresh client sockets per round trip, and 16 in-flight requests in the concurrent phases.
-
-| Phase | 10 zones | 100 zones | 1,000 zones |
-| --- | ---: | ---: | ---: |
-| Zone metadata | 3,614 / 0.371 | 4,640 / 0.310 | 4,621 / 0.265 |
-| Record RRset retrieval | 2,783 / 0.530 | 3,243 / 0.390 | 3,396 / 0.438 |
-| Resolve | 1,405 / 1.101 | 1,632 / 0.795 | 1,297 / 0.886 |
-| UDP round trip | 881 / 2.266 | 1,201 / 1.004 | 933 / 3.385 |
-| TCP round trip | 580 / 2.449 | 761 / 1.729 | 640 / 2.094 |
-| UDP concurrent | 979 / 20.610 | 1,127 / 15.606 | 844 / 40.265 |
-| TCP concurrent | 600 / 38.109 | 638 / 33.167 | 710 / 31.242 |
-
-Every measured positive resolve used two DB reads. The measurements describe warm loopback traffic with an in-memory ServerDB. Disk performance, remote latency, large RRsets, and cross-process visibility of live updates were outside this benchmark.
-
-### Mixed query load
-
-The load benchmark seeds 250 zones with 24 address owners per zone. Each phase
-runs 600 queries on loopback with fresh client sockets. The mix is 70% positive
-answers, 15% existing owners without the requested type, 10% missing owners,
-and 5% unhosted names. A new query is sent when the prior one finishes, up to
-the configured concurrency. The runner checks every response code, transaction
-ID, and answer and authority counts. It reports p50, p95, and p99 plus p95
-by response class.
-
-Two runs on Node 24.18.0 completed all 9,600 requests with zero timeouts or
-unexpected responses. Each cell shows the observed range across the two runs.
-
-| In flight | UDP queries/s | UDP p95 (ms) | TCP queries/s | TCP p95 (ms) |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 625–705 | 2.7–3.0 | 457–575 | 2.6–3.5 |
-| 4 | 698–748 | 9.7–10.6 | 546–588 | 9.2–13.5 |
-| 16 | 851–875 | 25.7–27.5 | 556–580 | 43.6–48.2 |
-| 64 | 769–993 | 89.4–140.4 | 614–644 | 117.6–130.3 |
-
-Set `DNS_LOAD_ZONES`, `DNS_LOAD_OWNERS`, `DNS_LOAD_SAMPLES`, and
-`DNS_LOAD_CONCURRENCY` (a comma-separated list) to rerun with a different
-load. These are loopback measurements. The TCP results include opening a
-connection for each query.
-
-Set `DNS_LOAD_LAYOUT=hostname` to benchmark hostname databases and type
-arrays against the same optimized CoCreateDB. `DNS_LOAD_PROFILE=routing`
-adds a CNAME and delegation workload, with each case making up 5% of
-requests and positive A requests making up 60%. Set
-`DNS_LOAD_PROFILE=positive` to measure exact A hits by themselves or
-`DNS_LOAD_PROFILE=nxdomain` to measure missing names in a hosted zone.
-
-The comparison used 250 zones, 24 address owners per zone, and 16
-requests in flight. Two runs per layout measured 4,000 UDP and 4,000 TCP
-requests each. Every reply passed validation.
-
-| Routing workload | Zone database and `records` | Hostname database and type array |
-| --- | ---: | ---: |
-| UDP queries/s | 1,197–1,209 | 327–332 |
-| UDP p95 | 21.2–21.5 ms | 63.4–65.1 ms |
-| TCP queries/s | 780–835 | 274–281 |
-| TCP p95 | 29.9–30.3 ms | 75.3–76.8 ms |
-
-With exact A hits alone, one run per layout measured 1,396 UDP queries/s
-for the zone layout and 1,350 for the hostname layout. TCP measured
-922 and 765 queries/s respectively.
-
-With missing names alone, a 1,200-query phase at the same concurrency
-measured 647 UDP queries/s at 37.6 ms p95 for the zone layout and 50
-UDP queries/s at 339.1 ms p95 for the hostname layout. TCP measured
-519 and 48 queries/s respectively. Both layouts returned the expected
-`NXDOMAIN` responses throughout.
-
-The hostname layout removes the owner and type filter from the RRset read.
-It still reads the array catalogs to locate the apex SOA and check for
-delegation. A typical exact hit takes four CoCreateDB calls in that layout
-and two in the zone layout. Checking for an empty non-terminal can also
-scan the shared database-name catalog, whereas the zone layout confines
-that check to a single zone's records.
-
-### Grouped RRset comparison
-
-The primary comparison alternated two runs per layout against the optimized
-CoCreateDB. Each run timed 8,000 UDP and 8,000 TCP queries on one process,
-with 250 zones, 24 address owners per zone, one address per RRset, and 16
-requests in flight. The query mix matched the previous speed test and TCP
-opened a new connection per query. All 64,000 replies passed. The previous
-1,375 UDP and 836 TCP queries/s reference is close to the repeated baseline.
-
-| Transport and layout | Queries/s | p50 (ms) | p95 (ms) | p99 (ms) |
-| --- | ---: | ---: | ---: | ---: |
-| UDP, zone | 1,362–1,369 | 10.3–10.5 | 19.1–19.3 | 23.4–29.2 |
-| UDP, grouped RRset | 1,257–1,353 | 10.8–10.9 | 19.9–21.9 | 24.4–44.3 |
-| TCP, zone | 857–895 | 16.4–17.3 | 27.5–28.2 | 34.0–35.3 |
-| TCP, grouped RRset | 813–875 | 16.9–17.9 | 29.4–30.3 | 33.2–38.6 |
-
-The grouped layout used **3.60 DB calls per query** versus **2.65**. It
-checks separate owner arrays for records and delegation boundaries. After
-loading and indexing, zone versus grouped measured **33.2 versus 132.5 MiB**
-of V8 heap, **502 versus 6,502** resident Trees, and **4,255 versus 39,755**
-index roots. Summing catalog counts gave **46,752 versus 58,502** index
-entries. RSS was about **156–157 versus 333–334 MiB**.
-
-Each cell below lists zone / grouped results. These are single paired runs
-of the same mixed workload, with 1,000–2,000 queries per transport.
-
-| Zones × address owners × addresses | UDP queries/s | TCP queries/s | UDP p95 (ms) |
-| --- | ---: | ---: | ---: |
-| 25 × 8 × 1 | 1,093 / 1,035 | 763 / 647 | 26.3 / 23.5 |
-| 25 × 96 × 1 | 1,125 / 1,114 | 711 / 693 | 21.5 / 21.1 |
-| 25 × 24 × 8 | 955 / 1,057 | 664 / 679 | 23.4 / 23.8 |
-| 12 × 16 × 64 | 338 / 702 | 288 / 540 | 65.7 / 35.2 |
-| 12 × 12 × 16, local persistence | 740 / 913 | 541 / 632 | 30.9 / 24.7 |
-
-At 64 addresses, grouping reduced index entries from **86,246 to 14,042**
-and resident heap from **33.6 to 29.6 MiB**, while increasing index roots
-from **209 to 13,433**. In the local persistence trial, loading the dataset
-produced **2,585 writes / 1,219,172 bytes** for the zone layout and
-**3,721 writes / 1,420,422 bytes** for the grouped layout. Updating one
-address after indexing produced three writes in both cases, with
-**9,324 versus 3,746 bytes** written. The corresponding JSON CRUD response
-was **586 versus 907 bytes**, including a **109 versus 119 byte** mutation
-section. At 64 addresses, the grouped response reached **1,963 bytes**.
-These response sizes estimate payload cost. Peer transport, fan-out,
-and remote application were outside the fixture.
-
-Adding coordinates and server IDs with `DNS_LOAD_GEO=1` to an
-eight-address workload with aliases and referrals gave **898 versus 959
-UDP queries/s** and **647 versus 599 TCP queries/s**. The grouped version
-used **55.6 MiB** of heap versus **21.6 MiB** for the zone layout.
-Updating one address returned **1,348 versus 659 JSON bytes** in the
-grouped and zone layouts respectively. This trial measured serving
-metadata-bearing records. The tests exercise the selection hook separately.
-
-The worker trial used 100 zones per independent process, 24 address
-owners per zone, one address per RRset, and 16 requests in flight per
-process. The two workers started their phases together and each used its
-own DNS listener and in-memory ServerDB.
-
-| Workers | UDP queries/s, zone / grouped | TCP queries/s, zone / grouped |
-| ---: | ---: | ---: |
-| 1 | 1,207 / 1,222 | 823 / 706 |
-| 2 | 1,439 / 1,454 | 1,032 / 1,026 |
-
-Reproduce with `DNS_LOAD_LAYOUT=zone` or `rrset`. Change the value count
-with `DNS_LOAD_RRSET_SIZE`, use `DNS_LOAD_PERSISTENCE=local` for a
-temporary filesystem fixture, and run `node --expose-gc test/dns/load.js`
-to compare resident memory after garbage collection. Use
-`DNS_LOAD_WORKERS=2 node test/dns/workers.js` for synchronized workers.
-
-Keep the zone layout as the default for predominantly small RRsets.
-Grouping is worth testing on workloads with large RRsets, where fewer
-individual record reads can outweigh the extra owner Trees.
-
-### Relative hostname and type array comparison
-
-Run the exact hierarchy against the existing layout with the same
-optimized CoCreateDB:
-
-```sh
-DNS_LOAD_LAYOUT=zone DNS_LOAD_SAMPLES=8000 DNS_LOAD_CONCURRENCY=16 node --expose-gc test/dns/load.js
-DNS_LOAD_LAYOUT=hostname-type DNS_LOAD_SAMPLES=8000 DNS_LOAD_CONCURRENCY=16 node --expose-gc test/dns/load.js
-```
-
-The comparison alternated two runs per layout on one Node.js process with
-250 zones, 24 address owners per zone, and one address per RRset. Each run
-measured 8,000 UDP and 8,000 TCP queries using the original mixed workload.
-Each layout returned all 32,000 expected replies.
-
-| Transport and layout | Queries/s | p50 (ms) | p95 (ms) | p99 (ms) |
-| --- | ---: | ---: | ---: | ---: |
-| UDP, zone | 1,328–1,369 | 10.5–10.7 | 19.5–20.0 | 24.5–27.8 |
-| UDP, hostname and type | 1,219–1,225 | 11.8–12.1 | 21.5–21.9 | 28.0–28.3 |
-| TCP, zone | 834–876 | 16.8–17.6 | 28.2–29.0 | 33.2–34.8 |
-| TCP, hostname and type | 773–784 | 18.7–18.9 | 31.5–31.8 | 39.3–40.0 |
-
-The nested layout used **4.20 DB calls per query** versus **2.65** in
-the zone layout. A representative positive request uses one metadata read
-for zones, two array catalog reads for the apex and requested hostname,
-and one direct read of the type array. The additional catalogs and Trees
-cost more than the field predicates did in the zone layout.
-
-After seeding and indexing, the zone and nested layouts used **33.1
-versus 206 MiB** of V8 heap, **502 versus 12,752** resident Trees,
-**4,255 versus 52,255** index roots, and **46,752 versus 71,002** index
-entries. V8 heap was measured after an explicit garbage collection.
-
-The exact A hit profile at the same zone density measured **1,408 versus
-1,206 UDP queries/s** and **817 versus 721 TCP queries/s**, comparing zone
-with nested hostname and type. Each exact hit used two or four DB calls
-respectively. UDP p95 was **17.2 versus 24.0 ms**.
-
-With eight addresses per RRset, 25 zones, 24 address owners per zone,
-and a routing mix that included aliases and referrals, one paired trial
-showed a different result:
-
-| Layout | UDP queries/s | TCP queries/s | UDP p95 (ms) | DB calls/query |
-| --- | ---: | ---: | ---: | ---: |
-| Zone and records | 932 | 586 | 26.5 | 2.80 |
-| Grouped RRset | 976 | 652 | 27.5 | 3.85 |
-| Relative hostname and type | 1,017 | 714 | 23.5 | 4.50 |
-
-The local persistence trial used 12 zones, 12 address owners per zone,
-and 16 addresses per RRset. The zone and nested layouts made **2,585
-versus 4,349** filesystem writes during seeding and wrote **1,219,172
-versus 1,551,851 bytes**. Updating one address wrote **9,324 versus 2,023
-bytes**, with three writes in both layouts. The response still contained
-one record in both layouts, with the same **109-byte** JSON mutation
-section.
-
-
-## Distributed architecture and geographic selection
-
-CoCreate DNS is initialized once in the CoCreate Server primary process. It uses that server's shared database and configuration interfaces. CoCreate Cluster continues to own worker and mesh orchestration; DNS does not create another mesh or duplicate ServerDB. Deployments that run multiple independent server primaries can use the same persisted zone data and configuration, while the existing CoCreate deployment and network layer determines where queries reach a DNS listener.
-
-For dynamic A/AAAA selection, attach `server.selectDnsRecords({ request, client, records })` before DNS initialization. Return a nonempty subset of the supplied answer records to choose addresses by resolver IP, EDNS Client Subnet, geographic metadata, health, or application policy. Return `undefined` to retain the entire RRset. The callback cannot introduce records that were not in the authoritative RRset, and DNSSEC-OK queries bypass it. EDNS Client Subnet is parsed and echoed with scope information when used by the selector.
-
-The selector is an extension point; CoCreate DNS does not fetch geolocation databases or infer coordinates by itself. Keep routing inputs and policy in the shared server context or application services.
-
-## Performance and benchmarks
-
-DNS includes a focused microbenchmark (`node test/dns/benchmark.js`), a configurable end-to-end load harness (`node test/dns/load.js`), and a synchronized multi-process harness (`node test/dns/workers.js`). These use loopback sockets and an isolated CoCreateDB fixture. They measure local encode/decode, resolution, UDP/TCP, database layouts, RRset sizes, routing callbacks, persistence modes, and concurrency. Results depend on Node.js, operating system, storage mode, and machine load; these harnesses are comparative local measurements, not production capacity guarantees.
-
-Defaults include 250 zones, 24 owners per zone, 600 requests per concurrency level, and concurrency levels 1, 4, 16, and 64. Environment variables documented in the harness control the scenario and scale. For repeatable comparisons, use the same Node version, fixture, persistence mode, sample count, and concurrency on both revisions. The extraction retains the resolver and benchmark code without changing packet or database hot paths.
-
-
-## Contributing and license
-
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for the contribution workflow. CoCreate DNS is distributed under the GNU Affero General Public License v3; see [LICENSE](./LICENSE) for the full terms.
+CoCreate DNS is distributed under the GNU Affero General Public License v3. See [LICENSE](LICENSE).

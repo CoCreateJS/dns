@@ -4,8 +4,8 @@ import dgram from 'node:dgram';
 import { once } from 'node:events';
 import { promisify } from 'node:util';
 import test from 'node:test';
-import { decode, encode } from '../src/dns.js';
-import { fixture, query, soa, tcp, udp, zone } from './dns/fixture.js';
+import { decode, decodeMessage, encode } from '../src/dns.js';
+import { fixture, query, scope, soa, tcp, udp, zone } from './dns/fixture.js';
 
 const run = promisify(execFile);
 const flags = packet => packet.readUInt16BE(2);
@@ -41,11 +41,24 @@ const records = [
     rr('tlsa.example.test', 'TLSA', { usage: 3, selector: 1, matchingType: 1, associationData: 'ab'.repeat(32) }),
     rr('naptr.example.test', 'NAPTR', { order: 1, preference: 2, flags: 'S', services: 'SIP+D2U', regexp: '', replacement: 'www.example.test' }),
     rr('uri.example.test', 'URI', { priority: 1, weight: 2, target: 'https://www.example.test' }),
+    rr('hinfo.example.test', 'HINFO', { cpu: 'x86_64', os: 'Linux' }),
+    rr('rp.example.test', 'RP', { mbox: 'hostmaster.example.test', txt: 'info.example.test' }),
+    rr('cert.example.test', 'CERT', { certType: 1, keyTag: 123, algorithm: 13, certificate: 'AQID' }),
+    rr('sig.example.test', 'RRSIG', { typeCovered: 'A', algorithm: 13, labels: 2, originalTTL: 60,
+        expiration: 2000000000, inception: 1900000000, keyTag: 123, signerName: zone, signature: 'AQID' }),
+    rr('nsec.example.test', 'NSEC', { nextDomain: 'next.example.test', types: ['A', 'AAAA', 'RRSIG', 65000] }),
+    rr('nsec3.example.test', 'NSEC3', { hashAlgorithm: 1, flags: 0, iterations: 2, salt: 'abcd',
+        nextHashedOwnerName: '0123456789abcdefghijklmnopqrstuv', types: ['A', 'NS'] }),
+    rr('nsec3param.example.test', 'NSEC3PARAM', { hashAlgorithm: 1, flags: 0, iterations: 2, salt: 'abcd' }),
+    rr('cds.example.test', 'CDS', { keyTag: 123, algorithm: 13, digestType: 2, digest: 'ab'.repeat(32) }),
+    rr('cdnskey.example.test', 'CDNSKEY', { flags: 257, protocol: 3, algorithm: 13, publicKey: Buffer.alloc(64, 1).toString('base64') }),
+    rr('smimea.example.test', 'SMIMEA', { usage: 3, selector: 1, matchingType: 1, associationData: 'ab'.repeat(32) }),
+    rr('openpgp.example.test', 'OPENPGPKEY', 'AQID'),
     { name: 'raw.example.test', type: 'TYPE65280', ttl: 90, rdataHex: '0102aabb' },
     ...Array.from({ length: 16 }, (_, i) => rr('large.example.test', 'TXT', String(i).padStart(2, '0') + 'x'.repeat(240)))
 ];
 
-for (const layout of ['zone', 'hostname', 'rrset', 'hostname-type'])
+for (const layout of ['zone', 'hostname', 'rrset', 'hostname-type', 'hostname-records'])
 test(`authoritative DNS over UDP, IPv6 and fragmented/pipelined TCP with real ServerDB (${layout})`, async t => {
     const env = await fixture(undefined, layout);
     t.after(env.close);
@@ -57,8 +70,6 @@ test(`authoritative DNS over UDP, IPv6 and fragmented/pipelined TCP with real Se
         rr('www.child.example.test', 'A', '192.0.2.30')
     ]);
     await env.ready();
-    await Promise.all([env.dns.start(), env.dns.start()]);
-
     const lookup = (name, type = 1) => env.dns.resolve(decode(query(name, type)));
     const requests = [];
     const executeRead = env.server.db.execute;
@@ -74,11 +85,15 @@ test(`authoritative DNS over UDP, IPv6 and fragmented/pipelined TCP with real Se
     } else if (layout === 'rrset') {
         assert.deepEqual(env.calls, ['db.database.read', 'db.object.read', 'db.object.read']);
         assert.deepEqual(requests.filter(request => request.execute === 'db.object.read').map(request => request.array), ['@', 'www']);
-    } else {
+    } else if (layout === 'hostname-type') {
         assert.deepEqual(env.calls, ['db.database.read', 'db.array.read', 'db.array.read', 'db.object.read']);
         const { database, hostname, array, filter } = requests.at(-1);
         assert.deepEqual({ database, hostname, array, filter },
             { database: zone, hostname: 'www', array: 'A', filter: { limit: 0 } });
+    } else {
+        assert.ok(requests.some(request => request.execute === 'db.object.read' && request.database === zone && request.array === 'www'));
+        const typed = requests.find(request => request.execute === 'db.object.read' && request.array === 'www');
+        assert.deepEqual(typed.filter.query.type, { $in: ['A', 'TYPE1', 1, '1', 'CNAME', 'TYPE5', 5, '5'] });
     }
     env.calls.length = 0;
     assert.equal((await lookup('www.child.example.test')).answers[0].data, '192.0.2.30');
@@ -159,7 +174,7 @@ test(`authoritative DNS over UDP, IPv6 and fragmented/pipelined TCP with real Se
     });
 });
 
-test('compression, name and EDNS wire checks', () => {
+test('compression, name, EDNS and generic response decoding checks', () => {
     const q = decode(query('www.example.test'));
     const result = encode(q, { answers: [rr(q.name, 'A', '192.0.2.1')] });
     assert.equal(result.readUInt16BE(query(q.name).length), 0xc00c);
@@ -174,16 +189,84 @@ test('compression, name and EDNS wire checks', () => {
     assert.throws(() => encode(q, { answers: [rr(q.name, 'HTTPS', {
         priority: 1, params: { port: 443, 3: 443 }
     })] }), /duplicate/);
+    const unknown = encode(q, { answers: [{ name: q.name, type: 65000, ttl: 30, rdataHex: '01020304' }] });
+    const decoded = decodeMessage(unknown);
+    assert.equal(decoded.answers[0].type, 65000);
+    assert.equal(decoded.answers[0].rdataHex, '01020304');
+    const structured = encode(q, { answers: [rr(q.name, 'HTTPS', { priority: 1, target: '.', params: { alpn: ['h2'], port: 443 } })] });
+    assert.deepEqual(decodeMessage(structured).answers[0].data, { priority: 1, target: '.', params: { alpn: ['h2'], port: 443 } });
 });
 
-for (const layout of ['zone', 'hostname', 'rrset', 'hostname-type'])
+test('new structured RDATA codecs survive complete-message encode and decode', () => {
+    const question = decode(query('codecs.example.test'));
+    const values = [
+        ['HINFO', { cpu: 'x86_64', os: 'Linux' }],
+        ['RP', { mbox: 'hostmaster.example.test', txt: 'info.example.test' }],
+        ['CERT', { certType: 1, keyTag: 123, algorithm: 13, certificate: 'AQID' }],
+        ['RRSIG', { typeCovered: 'A', algorithm: 13, labels: 2, originalTTL: 60,
+            expiration: 2000000000, inception: 1900000000, keyTag: 123, signerName: zone, signature: 'AQID' }],
+        ['NSEC', { nextDomain: 'next.example.test', types: ['A', 'AAAA', 'RRSIG', 65000] }],
+        ['NSEC3', { hashAlgorithm: 1, flags: 0, iterations: 2, salt: 'abcd',
+            nextHashedOwnerName: '0123456789abcdefghijklmnopqrstuv', types: ['A', 'NS'] }],
+        ['NSEC3PARAM', { hashAlgorithm: 1, flags: 0, iterations: 2, salt: 'abcd' }],
+        ['CDS', { keyTag: 123, algorithm: 13, digestType: 2, digest: 'ab'.repeat(32) }],
+        ['CDNSKEY', { flags: 257, protocol: 3, algorithm: 13, publicKey: Buffer.alloc(64, 1).toString('base64') }],
+        ['SMIMEA', { usage: 3, selector: 1, matchingType: 1, associationData: 'ab'.repeat(32) }],
+        ['OPENPGPKEY', 'AQID']
+    ];
+    for (const [type, data] of values) {
+        const wire = encode(question, { answers: [rr(question.name, type, data)] });
+        assert.deepEqual(decodeMessage(wire).answers[0].data, data, type);
+    }
+});
+
+test('standard hostname arrays serve scalar, combined and arbitrary numeric types through ordinary DB filters', async t => {
+    const env = await fixture(['127.0.0.1']);
+    t.after(env.close);
+    await env.put(zone, [
+        rr(zone, 'SOA', soa),
+        { name: 'app.example.test', type: ['A', 'AAAA'], ttl: { A: 60, AAAA: 90 },
+            data: { A: '192.0.2.44', AAAA: '2001:db8::44' }, serverId: 'shared-destination',
+            location: { type: 'Point', coordinates: [-74.006, 40.7128] } },
+        { name: 'app.example.test', type: 65000, ttl: 45, rdataHex: '01020304', serverId: 'future-type' },
+        { name: 'numeric.example.test', type: ['1', 'TYPE28'], ttl: 60,
+            data: { '1': '192.0.2.55', TYPE28: '2001:db8::55' } }
+    ]);
+    await env.ready();
+
+    const combined = await env.runtime.send({ ...scope, database: zone, array: 'app', execute: 'db.object.read',
+        filter: { query: { type: { $in: ['A', 1, 'TYPE1'] } }, limit: 0 } });
+    assert.equal(combined.success, true);
+    assert.equal(combined.object.length, 1, 'array membership finds the combined object');
+    assert.equal(combined.object[0].type.length, 2);
+
+    const a = await env.dns.resolve(decode(query('app.example.test', 1)));
+    const aaaa = await env.dns.resolve(decode(query('app.example.test', 28)));
+    assert.deepEqual(a.answers.map(row => [row.type, row.ttl, row.data]), [['A', 60, '192.0.2.44']]);
+    assert.deepEqual(aaaa.answers.map(row => [row.type, row.ttl, row.data]), [['AAAA', 90, '2001:db8::44']]);
+    assert.equal(a.answers[0].serverId, aaaa.answers[0].serverId);
+    assert.deepEqual(a.answers[0].location, aaaa.answers[0].location);
+
+    for (const [type, expected] of [[1, '192.0.2.55'], [28, '2001:db8::55'], [65000, undefined]]) {
+        const response = await env.dns.resolve(decode(query(type === 65000 ? 'app.example.test' : 'numeric.example.test', type)));
+        if (type === 65000) assert.equal(response.answers.find(row => row.type === type).rdataHex, '01020304');
+        else assert.equal(response.answers[0].data, expected);
+    }
+
+    const missing = await env.dns.resolve(decode(query('app.example.test', 16)));
+    assert.equal(missing.rcode, 0, 'existing host with no TXT data returns NODATA');
+    assert.deepEqual(missing.answers, []);
+    assert.equal((await env.dns.resolve(decode(query('absent.example.test', 1)))).rcode, 3);
+    const wire = encode(decode(query('app.example.test', 65000)), { answers: [{ name: 'app.example.test', type: 65000, ttl: 45, rdataHex: '01020304' }] });
+    assert.equal(decodeMessage(wire).answers[0].rdataHex, '01020304');
+});
+
+for (const layout of ['zone', 'hostname', 'rrset', 'hostname-type', 'hostname-records'])
 test(`empty reads, missing zones, and failed reads have distinct wire responses (${layout})`, async t => {
     const env = await fixture(['127.0.0.1'], layout);
     t.after(env.close);
     await env.put(zone, [rr(zone, 'SOA', soa), rr('present.example.test', 'TXT', 'exists')]);
     await env.ready();
-    await env.dns.start();
-
     const cases = [
         { name: 'present.example.test', rcode: 0, authoritative: true },
         { name: 'absent.example.test', rcode: 3, authoritative: true },
@@ -285,6 +368,7 @@ test('grouped RRsets preserve shared TTL and pass per-record metadata to routing
 test('listener startup rolls back and can be retried after a UDP bind failure', async t => {
     const env = await fixture(['127.0.0.1']);
     t.after(env.close);
+    await env.dns.stop();
     const blocker = dgram.createSocket('udp4');
     blocker.bind(env.port, '127.0.0.1');
     await once(blocker, 'listening');
@@ -296,4 +380,16 @@ test('listener startup rolls back and can be retried after a UDP bind failure', 
     await env.dns.start();
     assert.equal(flags(await udp(env.port, query('unhosted.test'))) & 15, 5);
     await Promise.all([env.dns.stop(), env.dns.stop()]);
+});
+
+test('DNS initializes listeners by default and honors an explicit disabled property', async t => {
+    const enabled = await fixture(['127.0.0.1']);
+    t.after(enabled.close);
+    await enabled.put(zone, [rr(zone, 'SOA', soa), rr('app.example.test', 'A', '192.0.2.10')]);
+    await enabled.ready();
+    assert.equal(flags(await udp(enabled.port, query('app.example.test'))) & 15, 0);
+
+    const disabled = await fixture(['127.0.0.1'], 'hostname-records', false, { server: { isDNS: false } });
+    t.after(disabled.close);
+    await assert.rejects(tcp(disabled.port, [query('app.example.test')]), { code: 'ECONNREFUSED' });
 });

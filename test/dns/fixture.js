@@ -28,7 +28,7 @@ export function query(name, type = 1, options = {}) {
     return Buffer.concat([header, question, opt, data]);
 }
 
-export async function fixture(addresses = ['127.0.0.1', '::1'], recordLayout = 'zone', persistence = false) {
+export async function fixture(addresses = ['127.0.0.1', '::1'], recordLayout = 'hostname-records', persistence = false, options = {}) {
     const probe = net.createServer().listen(0, '127.0.0.1');
     await once(probe, 'listening');
     const { port } = probe.address();
@@ -37,21 +37,55 @@ export async function fixture(addresses = ['127.0.0.1', '::1'], recordLayout = '
         organizationId: scope.organizationId,
         config: { get: () => ({ enabled: true, port, addresses, defaultTTL: 73, recordLayout }) }
     });
+    Object.assign(server, options.server);
     const roots = recordLayout === 'hostname-type' ? {
         ...defaultConfiguration().roots, hostname: { parent: 'database' }, array: { parent: 'hostname' }
     } : undefined;
     const runtime = await createRuntime(server, { persistence, roots });
     const calls = [];
     const errors = [];
+    let leafCount = 0;
     server.on('dnsError', error => errors.push(error));
     server.db = { execute: request => { calls.push(request.execute); return runtime.send(request); } };
     const dns = await DNS(server);
     const create = async (database, array, object, hostname) => {
-        const result = await runtime.send({ ...recordScope, database, array, ...(hostname !== undefined && { hostname }), execute: 'db.object.create', object });
+        const result = await runtime.send({ ...scope, database, array, ...(hostname !== undefined && { hostname }), execute: 'db.object.create', object });
         assert.equal(result.success, true, result.error?.join('; '));
+        leafCount += result.object.length;
+        return result.object.length;
     };
     const put = async (database, objects) => {
         if (recordLayout === 'zone') return create(database, 'records', objects);
+        if (recordLayout === 'hostname-records') {
+            let input = Array.isArray(objects) ? objects : [objects];
+            if (options.combined) {
+                const combined = new Map();
+                const rest = [];
+                for (const row of input) {
+                    if (!['A', 'AAAA'].includes(row.type)) { rest.push(row); continue; }
+                    const key = JSON.stringify([row.name, row.serverId ?? row.data, row.location]);
+                    if (!combined.has(key)) combined.set(key, { ...Object.fromEntries(Object.entries(row)
+                        .filter(([field]) => !['type', 'ttl', 'data'].includes(field))) });
+                    const target = combined.get(key);
+                    target.type ??= [];
+                    target.type.push(row.type);
+                    target.ttl ??= {};
+                    target.ttl[row.type] = row.ttl;
+                    target.data ??= {};
+                    target.data[row.type] = row.data;
+                }
+                input = [...rest, ...combined.values()];
+            }
+            const owners = new Map();
+            for (const { name, ...record } of input) {
+                const owner = name === database ? '@' : database === '.' ? name : name.slice(0, -database.length - 1);
+                const array = owner === '@' && name !== database ? '\\064' : owner;
+                if (!owners.has(array)) owners.set(array, []);
+                owners.get(array).push(record);
+            }
+            for (const [array, records] of owners) await create(database, array, records);
+            return;
+        }
         const owners = new Map();
         for (const { name, type, ...record } of Array.isArray(objects) ? objects : [objects]) {
             if (!owners.has(name)) owners.set(name, new Map());
@@ -78,7 +112,7 @@ export async function fixture(addresses = ['127.0.0.1', '::1'], recordLayout = '
             await create(database, array, sets);
         }
     };
-    return { dns, port, put, runtime, server, calls, errors, ready: () => waitForIdle(runtime),
+    return { dns, port, put, runtime, server, calls, errors, ready: () => waitForIdle(runtime), leafCount: () => leafCount,
         close: async () => { await dns.stop(); await runtime.close(); } };
 }
 

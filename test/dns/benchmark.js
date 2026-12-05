@@ -6,7 +6,8 @@ const sizes = process.argv.slice(2).map(Number);
 if (!sizes.length) sizes.push(10, 100, 1000);
 const samples = Number(process.env.DNS_BENCH_SAMPLES ?? 320);
 const concurrency = 16;
-const env = await fixture(['127.0.0.1']);
+// Keep the historical low-level baseline on its original zone-record layout.
+const env = await fixture(['127.0.0.1'], 'zone');
 
 async function measure(label, fn, { count = samples, parallel = 1 } = {}) {
     await Promise.all(Array.from({ length: parallel }, (_, i) => fn(i)));

@@ -19,6 +19,7 @@
     "test": "node --test test/dns.test.js",
     "benchmark": "node test/dns/benchmark.js",
     "benchmark:load": "node test/dns/load.js",
+    "benchmark:hierarchy": "node test/dns/hierarchy-benchmark.js",
     "benchmark:workers": "node test/dns/workers.js"
   },
   "repository": {
