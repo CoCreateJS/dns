@@ -1677,6 +1677,11 @@ async function serveTCP(connection, respond) {
 
 export async function DNS(server) {
     if (!server?.db?.execute) throw new TypeError('DNS requires server.db.execute');
+    const configuredDNS = server.config?.get?.('isDNS');
+    if (server.isDNS === undefined || server.isDNS === null) {
+        if (configuredDNS !== undefined && configuredDNS !== null)
+            server.isDNS = configuredDNS === true || configuredDNS === 'true';
+    }
     const local = await server.config?.get?.('dns');
     const remote = server.organizationId ? await server.config?.query?.('dns') : undefined;
     const config = { enabled: true, address: ['0.0.0.0', '::'], port: 53,
