@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { decode, encode } from '../../src/dns.js';
+import { decode, encode } from '../../src/index.js';
 import { fixture, query, recordScope, scope, tcp, udp } from './fixture.js';
 
 const sizes = process.argv.slice(2).map(Number);

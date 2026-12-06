@@ -4,7 +4,7 @@ import dgram from 'node:dgram';
 import { once } from 'node:events';
 import { promisify } from 'node:util';
 import test from 'node:test';
-import { decode, decodeMessage, encode } from '../src/dns.js';
+import { decode, decodeMessage, encode } from '../src/index.js';
 import { fixture, query, scope, soa, tcp, udp, zone } from './dns/fixture.js';
 
 const run = promisify(execFile);
@@ -392,4 +392,85 @@ test('DNS initializes listeners by default and honors an explicit disabled prope
     const disabled = await fixture(['127.0.0.1'], 'hostname-records', false, { server: { isDNS: false } });
     t.after(disabled.close);
     await assert.rejects(tcp(disabled.port, [query('app.example.test')]), { code: 'ECONNREFUSED' });
+});
+
+test('forwards configured upstream DNS queries over UDP and validates the matching response', async t => {
+    const env = await fixture(['127.0.0.1']);
+    t.after(env.close);
+    const request = query('www.external.test');
+    const decoded = decode(request);
+    const upstream = encode(decoded, { answers: [rr(decoded.name, 'A', '192.0.2.77')], ra: true });
+    let sent;
+    env.server.config.query = async type => type === 'dns' ? {
+        routes: [{ domain: 'external.test', transport: 'udp', host: '192.0.2.53', port: 5353 }]
+    } : {};
+    env.server.udp.send = async options => {
+        sent = options;
+        return upstream;
+    };
+
+    const response = await udp(env.port, request);
+    assert.equal(sent.host, '192.0.2.53');
+    assert.equal(sent.port, 5353);
+    assert.deepEqual(sent.message, request);
+    assert.deepEqual(decodeMessage(response).answers.map(record => record.data), ['192.0.2.77']);
+});
+
+test('DNS records route exact types before wildcard types and keep local records local', async t => {
+    const env = await fixture(['127.0.0.1']);
+    t.after(env.close);
+    await env.put(zone, [
+        rr(zone, 'SOA', soa), rr(zone, 'NS', 'ns.example.test'),
+        { domain: 'route.example.test', type: 'A', value: '192.0.2.10' },
+        { domain: 'route.example.test', type: 'MX', udp: [
+            { host: '192.0.2.20', port: 53 },
+            { host: '192.0.2.21', port: 53 }
+        ] },
+        { domain: 'route.example.test', type: '*', udp: { host: '192.0.2.30', port: 53 } }
+    ]);
+    await env.ready();
+    const forwarded = [];
+    env.server.udp.send = async ({ host, port, message }) => {
+        forwarded.push({ host, port });
+        if (host === '192.0.2.20') throw new Error('first upstream unavailable');
+        return encode(decode(message), { ra: true });
+    };
+
+    const local = decodeMessage(await udp(env.port, query('route.example.test', 1)));
+    assert.deepEqual(local.answers.map(record => record.data), ['192.0.2.10']);
+    assert.deepEqual(forwarded, []);
+
+    await udp(env.port, query('route.example.test', 15));
+    await udp(env.port, query('route.example.test', 28));
+    assert.deepEqual(forwarded, [
+        { host: '192.0.2.20', port: 53 },
+        { host: '192.0.2.21', port: 53 },
+        { host: '192.0.2.30', port: 53 }
+    ]);
+});
+
+test('dynamic DNS state withdraws and restores the node address without stopping resolution', async t => {
+    const env = await fixture(['127.0.0.1']);
+    t.after(env.close);
+    await env.put(zone, [
+        rr(zone, 'SOA', soa),
+        rr('app.example.test', 'A', '192.0.2.10'),
+        rr('app.example.test', 'A', '192.0.2.20')
+    ]);
+    await env.ready();
+    env.server.ip = '192.0.2.10';
+    env.server.state = { isDNS: true, isProxy: false };
+
+    const question = decode(query('app.example.test'));
+    const withdrawn = await env.dns.resolve(question);
+    assert.deepEqual(withdrawn.answers.map(record => record.data), ['192.0.2.20']);
+    assert.equal(withdrawn.aa, true, 'DNS keeps answering while the node withdraws from application rotation');
+
+    env.server.state.isDNS = false;
+    const restored = await env.dns.resolve(question);
+    assert.deepEqual(restored.answers.map(record => record.data).sort(), ['192.0.2.10', '192.0.2.20']);
+
+    env.server.state.isProxy = true;
+    const proxying = await env.dns.resolve(question);
+    assert.deepEqual(proxying.answers.map(record => record.data), ['192.0.2.20']);
 });

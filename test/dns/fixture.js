@@ -5,7 +5,7 @@ import dgram from 'node:dgram';
 import { createRuntime } from '../../../db/test-support/runtime.mjs';
 import { defaultConfiguration } from '../../../db/src/server/configuration.js';
 import { waitForIdle } from '../../../db/test/benchmarks/shared/wait-for-index.mjs';
-import DNS from '../../src/dns.js';
+import { DNS } from '../../src/index.js';
 
 export const zone = 'example.test';
 export const soa = { mname: 'ns.example.test', rname: 'hostmaster.example.test',
@@ -37,6 +37,19 @@ export async function fixture(addresses = ['127.0.0.1', '::1'], recordLayout = '
         organizationId: scope.organizationId,
         config: { get: () => ({ enabled: true, port, addresses, defaultTTL: 73, recordLayout }) }
     });
+    server.udp = { createServer(port, socketOptions = {}) {
+        const socket = dgram.createSocket(socketOptions);
+        this[port] = socket;
+        socket.once('close', () => { delete this[port]; });
+        return socket;
+    } };
+    server.udp.send = async () => { throw new Error('No upstream UDP transport configured in DNS fixture'); };
+    server.tcp = { createServer(port, secure, options) {
+        const socket = options?.raw ? net.createServer() : net.createServer(options);
+        socket.secure = secure;
+        this[port] = socket;
+        return socket;
+    } };
     Object.assign(server, options.server);
     const roots = recordLayout === 'hostname-type' ? {
         ...defaultConfiguration().roots, hostname: { parent: 'database' }, array: { parent: 'hostname' }
@@ -55,9 +68,16 @@ export async function fixture(addresses = ['127.0.0.1', '::1'], recordLayout = '
         return result.object.length;
     };
     const put = async (database, objects) => {
-        if (recordLayout === 'zone') return create(database, 'records', objects);
+        if (recordLayout === 'zone') {
+            const input = (Array.isArray(objects) ? objects : [objects]).map(row => ({
+                ...row, ...(row.name === undefined && row.domain !== undefined ? { name: row.domain } : {})
+            }));
+            return create(database, 'records', input);
+        }
         if (recordLayout === 'hostname-records') {
-            let input = Array.isArray(objects) ? objects : [objects];
+            let input = (Array.isArray(objects) ? objects : [objects]).map(row => ({
+                ...row, ...(row.name === undefined && row.domain !== undefined ? { name: row.domain } : {})
+            }));
             if (options.combined) {
                 const combined = new Map();
                 const rest = [];
@@ -87,7 +107,9 @@ export async function fixture(addresses = ['127.0.0.1', '::1'], recordLayout = '
             return;
         }
         const owners = new Map();
-        for (const { name, type, ...record } of Array.isArray(objects) ? objects : [objects]) {
+        for (const { name, type, ...record } of (Array.isArray(objects) ? objects : [objects]).map(row => ({
+            ...row, ...(row.name === undefined && row.domain !== undefined ? { name: row.domain } : {})
+        }))) {
             if (!owners.has(name)) owners.set(name, new Map());
             const types = owners.get(name);
             if (!types.has(type)) types.set(type, []);

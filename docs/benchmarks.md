@@ -227,7 +227,7 @@ section.
 
 ## Distributed architecture and geographic selection
 
-CoCreate DNS is initialized once in the CoCreate Server primary process. It uses that server's shared database and configuration interfaces. CoCreate Cluster continues to own worker and mesh orchestration; DNS does not create another mesh or duplicate CoCreateDB. Deployments that run multiple independent server primaries can use the same persisted zone data and configuration, while the existing CoCreate deployment and network layer determines where queries reach a DNS listener.
+CoCreate DNS initializes in each worker process, including a primary that also owns worker responsibilities in zero-worker mode. Each worker binds shared UDP and TCP DNS listeners and uses its server context for database and configuration access. CoCreate Cluster owns worker and mesh orchestration; DNS does not create another mesh or duplicate CoCreateDB.
 
 For dynamic A/AAAA selection, attach `server.selectDnsRecords({ request, client, records })` before DNS initialization. Return a nonempty subset of the supplied answer records to choose addresses by resolver IP, EDNS Client Subnet, geographic metadata, health, or application policy. Return `undefined` to retain the entire RRset. The callback cannot introduce records that were not in the authoritative RRset, and DNSSEC-OK queries bypass it. EDNS Client Subnet is parsed and echoed with scope information when used by the selector.
 

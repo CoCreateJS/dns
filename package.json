@@ -39,7 +39,10 @@
   "type": "module",
   "main": "./src/index.js",
   "exports": {
-    ".": "./src/index.js",
-    "./dns": "./src/dns.js"
+    ".": "./src/index.js"
+  },
+  "peerDependencies": {
+    "@cocreate/tcp": "^1.0.0",
+    "@cocreate/udp": "^1.0.0"
   }
 }
