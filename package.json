@@ -1,16 +1,18 @@
 {
   "name": "@cocreate/dns",
   "version": "1.0.0",
-  "description": "Authoritative DNS resolution over UDP and TCP, backed by CoCreateDB and designed for distributed CoCreate servers.",
+  "description": "Database-driven authoritative DNS server for UDP and TCP, with dynamic record resolution and geographic application traffic placement across distributed CoCreate servers.",
   "keywords": [
-    "cocreate",
+    "javascript",
+    "nodejs",
     "dns",
     "authoritative-dns",
     "udp",
     "tcp",
-    "dnssec",
+    "distributed-systems",
     "geographic-routing",
-    "distributed-systems"
+    "networking",
+    "cocreatejs"
   ],
   "publishConfig": {
     "access": "public"
