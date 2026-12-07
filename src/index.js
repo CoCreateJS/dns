@@ -1817,7 +1817,7 @@ export async function DNS(server) {
             const udp = server.udp[port];
             udp.on('message', handleMessage);
             udp.on('error', onError);
-            try { await bind(udp, () => udp.bind(port, { address: udpHost, ipv6Only: family === 6 && !dualStack })); }
+            try { await bind(udp, () => udp.bind({ port, address: udpHost, ipv6Only: family === 6 && !dualStack })); }
             catch (error) { try { udp.close(); } catch {} throw error; }
             activeUdpListeners.add(udp);
             return api;
