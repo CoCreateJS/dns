@@ -1684,12 +1684,12 @@ export async function DNS(server) {
     }
     const local = await server.config?.get?.('dns');
     const remote = server.organizationId ? await server.config?.query?.('dns') : undefined;
-    const config = { enabled: true, address: ['0.0.0.0', '::'], port: 53,
+    const config = { enabled: true, port: 53,
         defaultTTL: 60, maxUdpSize: 1232, ...local, ...remote };
     if (server.isDNS === false) config.enabled = false;
     if (config.recordLayout !== undefined && !['zone', 'hostname', 'rrset', 'hostname-type', 'hostname-records'].includes(config.recordLayout))
         throw Error('Invalid DNS record layout');
-    const addresses = [config.addresses ?? config.address].flat();
+    let bindAddress = config.addresses ?? config.address ?? server.bindIp;
     config.maxUdpSize = Number(config.maxUdpSize);
     if (!Number.isInteger(config.maxUdpSize) || config.maxUdpSize < 512 || config.maxUdpSize > 65507)
         throw Error('Invalid DNS UDP size');
@@ -1788,6 +1788,10 @@ export async function DNS(server) {
         if (stopping) return stopping.then(start);
         if (!config.enabled || listeners.length && !starting) return Promise.resolve(api);
         starting ??= (async () => {
+            if (bindAddress == null && server.resolveBindIP) bindAddress = await server.resolveBindIP();
+            if (bindAddress == null && server.resolveBindIP)
+                throw Error('DNS could not determine a local bind address; configure dns.address.');
+            const addresses = [bindAddress ?? ['0.0.0.0', '::']].flat();
             if (!addresses.length) throw Error('DNS requires a listening address');
             if (!(config.platformOrganizationId ?? config.organizationId ?? server.organizationId))
                 throw Error('DNS requires a platform organization');
@@ -1800,6 +1804,7 @@ export async function DNS(server) {
             const tcpHost = dualStack ? '::' : addresses[0];
             server.tcp.createServer(port, { raw: true });
             const tcp = server.tcp[port];
+            tcp.managedByDns = true;
             tcp.maxConnections = 256;
             if (!registeredTcpHandlers.has(tcp)) {
                 tcp.on('connection', handleConnection);
@@ -1812,7 +1817,11 @@ export async function DNS(server) {
             boundPort = port;
             const udpHost = dualStack ? '::' : addresses[0];
             const family = net.isIP(udpHost);
-            server.udp.createServer(port, { type: family === 6 ? 'udp6' : 'udp4', ipv6Only: family === 6 && !dualStack });
+            server.udp.createServer(port, {
+                type: family === 6 ? 'udp6' : 'udp4',
+                ipv6Only: family === 6 && !dualStack,
+                reusePort: true
+            });
             ownsUdpListener = true;
             const udp = server.udp[port];
             udp.on('message', handleMessage);
