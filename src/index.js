@@ -1711,8 +1711,9 @@ export async function DNS(server) {
 
             // DNS-only and proxying nodes route application connections elsewhere.
             // Their own address must not be offered as an application destination.
-            const excludesSelf = server.state?.isDNS ||
-                (server.isProxy !== false && server.state?.isProxy);
+            const excludesSelf = server.isDNS === true ||
+                (server.isDNS !== false && server.state?.isDNS) ||
+                server.isProxy === true || (server.isProxy !== false && server.state?.isProxy);
             const ownAddress = excludesSelf ? addressKey(server.ip) : null;
             const eligible = ownAddress
                 ? candidates.filter(rr => addressKey(rr.data) !== ownAddress)
