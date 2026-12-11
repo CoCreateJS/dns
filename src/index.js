@@ -1788,8 +1788,7 @@ export async function DNS(server) {
         if (stopping) return stopping.then(start);
         if (!config.enabled || listeners.length && !starting) return Promise.resolve(api);
         starting ??= (async () => {
-            if (bindAddress == null && server.resolveBindIP) bindAddress = await server.resolveBindIP();
-            if (bindAddress == null && server.resolveBindIP)
+            if (bindAddress == null && server.udp)
                 throw Error('DNS could not determine a local bind address; configure dns.address.');
             const addresses = [bindAddress ?? ['0.0.0.0', '::']].flat();
             if (!addresses.length) throw Error('DNS requires a listening address');
