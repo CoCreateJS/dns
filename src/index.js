@@ -1764,7 +1764,7 @@ export async function DNS(server) {
         if (cordoned) return connection.destroy();
         connections.add(connection);
         connection.once('close', () => connections.delete(connection));
-        serveTCP(connection, respond).catch(error => {
+        serveTCP(connection, (...args) => cordoned ? undefined : respond(...args)).catch(error => {
             if (!connection.destroyed) onError(error);
             connection.destroy();
         });
@@ -1793,7 +1793,7 @@ export async function DNS(server) {
 
     function start() {
         if (stopping) return stopping.then(start);
-        if (cordoned || !config.enabled || listeners.length && !starting) return Promise.resolve(api);
+        if (!config.enabled || listeners.length && !starting) return Promise.resolve(api);
         starting ??= (async () => {
             if (typeof server.udp?.createServer !== 'function')
                 throw Error('[@cocreate/dns] Requires CoCreate UDP or a compatible UDP implementation.');
@@ -1849,12 +1849,11 @@ export async function DNS(server) {
     }
 
     const api = {
-        start, stop, resolve, decode,
+        config, enabled: config.enabled !== false, start, stop, resolve, decode,
         encode(response, result) { return encode(response.question ?? response, result ?? response); }
     };
     const onCordon = ({ value }) => {
         cordoned = Boolean(value);
-        return cordoned ? stop() : start();
     };
     if (typeof server.on === 'function') {
         server.on('state.cordon', onCordon);
