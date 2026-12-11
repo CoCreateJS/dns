@@ -1,6 +1,5 @@
 export default {
   dryRun: false,
-  // The first conventional feat commit on main resolves to the configured initial 1.0.0 version.
   branches: ["main"],
   plugins: [
     "@semantic-release/commit-analyzer",
