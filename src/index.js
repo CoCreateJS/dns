@@ -1743,7 +1743,11 @@ export async function DNS(server) {
         return findUpstream({ ...config, ...databaseConfig }, question.name);
     };
     const respond = createResponder(resolve, config, onError, routeForQuery,
-        options => server.udp.send(options));
+        options => {
+            if (typeof server.udp?.send !== 'function')
+                throw Error('[@cocreate/dns] UDP forwarding requires CoCreate UDP or a compatible send implementation.');
+            return server.udp.send(options);
+        });
     const listeners = [];
     const connections = new Set();
     const registeredTcpHandlers = new WeakSet();
@@ -1788,15 +1792,18 @@ export async function DNS(server) {
         if (stopping) return stopping.then(start);
         if (!config.enabled || listeners.length && !starting) return Promise.resolve(api);
         starting ??= (async () => {
-            if (bindAddress == null && server.udp)
-                throw Error('DNS could not determine a local bind address; configure dns.address.');
+            if (typeof server.udp?.createServer !== 'function')
+                throw Error('[@cocreate/dns] Requires CoCreate UDP or a compatible UDP implementation.');
+            if (typeof server.tcp?.createServer !== 'function')
+                throw Error('[@cocreate/dns] Requires CoCreate TCP or a compatible TCP implementation.');
+            if (bindAddress == null)
+                throw Error('[@cocreate/dns] No local bind address. Initialize CoCreate UDP or configure dns.address.');
             const addresses = [bindAddress ?? ['0.0.0.0', '::']].flat();
             if (!addresses.length) throw Error('DNS requires a listening address');
             if (!(config.platformOrganizationId ?? config.organizationId ?? server.organizationId))
                 throw Error('DNS requires a platform organization');
             let port = Number(config.port);
             if (addresses.some(host => !net.isIP(host))) throw Error('DNS listening addresses must be IPv4 or IPv6 addresses');
-            if (!server.tcp?.createServer || !server.udp?.createServer) throw Error('DNS requires the CoCreate TCP and UDP modules');
             const hasIPv4 = addresses.some(host => net.isIP(host) === 4);
             const hasIPv6 = addresses.some(host => net.isIP(host) === 6);
             const dualStack = hasIPv4 && hasIPv6 || addresses.includes('::');
