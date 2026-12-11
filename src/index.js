@@ -1686,7 +1686,8 @@ export async function DNS(server) {
     const remote = server.organizationId ? await server.config?.query?.('dns') : undefined;
     const config = { enabled: true, port: 53,
         defaultTTL: 60, maxUdpSize: 1232, ...local, ...remote };
-    if (server.isDNS === false) config.enabled = false;
+    const isWorker = server.isWorker ?? true;
+    if (!isWorker || server.isDNS === false) config.enabled = false;
     if (config.recordLayout !== undefined && !['zone', 'hostname', 'rrset', 'hostname-type', 'hostname-records'].includes(config.recordLayout))
         throw Error('Invalid DNS record layout');
     let bindAddress = config.addresses ?? config.address ?? server.bindIp;
@@ -1757,8 +1758,10 @@ export async function DNS(server) {
     let ownsUdpListener = false;
     let starting;
     let stopping;
+    let cordoned = false;
 
     function handleConnection(connection) {
+        if (cordoned) return connection.destroy();
         connections.add(connection);
         connection.once('close', () => connections.delete(connection));
         serveTCP(connection, respond).catch(error => {
@@ -1769,7 +1772,7 @@ export async function DNS(server) {
 
     function handleMessage(packet, client) {
         const udp = this;
-        if (!activeUdpListeners.has(udp) || pendingUdp >= 256 || stopping) return;
+        if (cordoned || !activeUdpListeners.has(udp) || pendingUdp >= 256 || stopping) return;
         pendingUdp++;
         respond(packet, 'udp', client).then(body => {
             if (body && activeUdpListeners.has(udp) && !stopping)
@@ -1790,7 +1793,7 @@ export async function DNS(server) {
 
     function start() {
         if (stopping) return stopping.then(start);
-        if (!config.enabled || listeners.length && !starting) return Promise.resolve(api);
+        if (cordoned || !config.enabled || listeners.length && !starting) return Promise.resolve(api);
         starting ??= (async () => {
             if (typeof server.udp?.createServer !== 'function')
                 throw Error('[@cocreate/dns] Requires CoCreate UDP or a compatible UDP implementation.');
@@ -1798,7 +1801,7 @@ export async function DNS(server) {
                 throw Error('[@cocreate/dns] Requires CoCreate TCP or a compatible TCP implementation.');
             if (bindAddress == null)
                 throw Error('[@cocreate/dns] No local bind address. Initialize CoCreate UDP or configure dns.address.');
-            const addresses = [bindAddress ?? ['0.0.0.0', '::']].flat();
+            const addresses = [bindAddress].flat();
             if (!addresses.length) throw Error('DNS requires a listening address');
             if (!(config.platformOrganizationId ?? config.organizationId ?? server.organizationId))
                 throw Error('DNS requires a platform organization');
@@ -1849,8 +1852,21 @@ export async function DNS(server) {
         start, stop, resolve, decode,
         encode(response, result) { return encode(response.question ?? response, result ?? response); }
     };
-    (server.shutdownHandlers ??= new Set()).add(() => api.stop());
-    if (server.isDNS !== false) await start();
+    const onCordon = ({ value }) => {
+        cordoned = Boolean(value);
+        return cordoned ? stop() : start();
+    };
+    if (typeof server.on === 'function') {
+        server.on('state.cordon', onCordon);
+        server.on('server.ready', start);
+    }
+    (server.shutdownHandlers ??= new Set()).add(async () => {
+        cordoned = true;
+        server.off?.('state.cordon', onCordon);
+        server.off?.('server.ready', start);
+        await stop();
+    });
+    if (typeof server.on !== 'function' || (server.isWorker === undefined && server.isPrimary === undefined)) await start();
     return api;
 }
 
