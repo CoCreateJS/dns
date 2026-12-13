@@ -1,3 +1,11 @@
+## [1.1.1](https://github.com/CoCreateJS/dns/compare/v1.1.0...v1.1.1) (2026-12-13)
+
+
+### Bug Fixes
+
+* honor configured DNS-only and proxy roles in address selection ([1663209](https://github.com/CoCreateJS/dns/commit/1663209b58d11605eed8d3b1082943f02169b190))
+* report missing DNS transport capabilities explicitly ([20b78e0](https://github.com/CoCreateJS/dns/commit/20b78e0034b9f84910fd76bd74ffadf598442a1e))
+
 # [1.1.0](https://github.com/CoCreateJS/dns/compare/v1.0.0...v1.1.0) (2026-12-13)
 
 
