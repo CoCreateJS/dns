@@ -1,6 +1,6 @@
 {
   "name": "@cocreate/dns",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Database-driven authoritative DNS server for UDP and TCP, with dynamic record resolution and geographic application traffic placement across distributed CoCreate servers.",
   "keywords": [
     "javascript",
