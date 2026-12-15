@@ -1690,7 +1690,7 @@ export async function DNS(server) {
     if (!isWorker || server.isDNS === false) config.enabled = false;
     if (config.recordLayout !== undefined && !['zone', 'hostname', 'rrset', 'hostname-type', 'hostname-records'].includes(config.recordLayout))
         throw Error('Invalid DNS record layout');
-    let bindAddress = config.addresses ?? config.address ?? server.bindIp;
+    let bindAddress = config.addresses ?? config.address ?? server.config?.get?.('bindIp');
     config.maxUdpSize = Number(config.maxUdpSize);
     if (!Number.isInteger(config.maxUdpSize) || config.maxUdpSize < 512 || config.maxUdpSize > 65507)
         throw Error('Invalid DNS UDP size');
