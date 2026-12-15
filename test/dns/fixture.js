@@ -4,7 +4,7 @@ import net from 'node:net';
 import dgram from 'node:dgram';
 import { createRuntime } from '../../../db/test-support/runtime.mjs';
 import { defaultConfiguration } from '../../../db/src/server/configuration.js';
-import { waitForIdle } from '../../../db/test/benchmarks/shared/wait-for-index.mjs';
+import { waitForIndex } from '../../../db/test/benchmarks/shared/wait-for-index.mjs';
 import { DNS } from '../../src/index.js';
 
 export const zone = 'example.test';
@@ -35,7 +35,9 @@ export async function fixture(addresses = ['127.0.0.1', '::1'], recordLayout = '
     await new Promise(resolve => probe.close(resolve));
     const server = Object.assign(new EventEmitter(), {
         organizationId: scope.organizationId,
-        config: { get: () => ({ enabled: true, port, addresses, defaultTTL: 73, recordLayout }) }
+        config: { get: key => key === 'dns'
+            ? ({ enabled: true, port, addresses, defaultTTL: 73, recordLayout })
+            : undefined }
     });
     server.udp = { createServer(port, socketOptions = {}) {
         const socket = dgram.createSocket(socketOptions);
@@ -59,10 +61,10 @@ export async function fixture(addresses = ['127.0.0.1', '::1'], recordLayout = '
     const errors = [];
     let leafCount = 0;
     server.on('dnsError', error => errors.push(error));
-    server.db = { execute: request => { calls.push(request.execute); return runtime.send(request); } };
+    server.db = { execute: request => { calls.push(request.execute); return runtime.execute(request); } };
     const dns = await DNS(server);
     const create = async (database, array, object, hostname) => {
-        const result = await runtime.send({ ...scope, database, array, ...(hostname !== undefined && { hostname }), execute: 'db.object.create', object });
+        const result = await runtime.execute({ ...scope, database, array, ...(hostname !== undefined && { hostname }), execute: 'db.object.create', object });
         assert.equal(result.success, true, result.error?.join('; '));
         leafCount += result.object.length;
         return result.object.length;
@@ -134,8 +136,8 @@ export async function fixture(addresses = ['127.0.0.1', '::1'], recordLayout = '
             await create(database, array, sets);
         }
     };
-    return { dns, port, put, runtime, server, calls, errors, ready: () => waitForIdle(runtime), leafCount: () => leafCount,
-        close: async () => { await dns.stop(); await runtime.close(); } };
+    return { dns, port, put, runtime, server, calls, errors, ready: () => waitForIndex(runtime), leafCount: () => leafCount,
+        close: async () => { await dns.stop(); await runtime.trees.close(); } };
 }
 
 export async function udp(port, packet, host = '127.0.0.1') {

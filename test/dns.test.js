@@ -135,7 +135,7 @@ test(`authoritative DNS over UDP, IPv6 and fragmented/pipelined TCP with real Se
 
     env.server.selectDnsRecords = ({ request, client, records: candidates }) => {
         assert.equal(request.clientSubnet.prefix, 24);
-        assert.equal(client.address, '127.0.0.1');
+        assert.ok(['127.0.0.1', '::ffff:127.0.0.1'].includes(client.address));
         return candidates.filter(record => record.data === '192.0.2.10');
     };
     const tailored = await udp(env.port, query('www.example.test', 1,
@@ -234,7 +234,7 @@ test('standard hostname arrays serve scalar, combined and arbitrary numeric type
     ]);
     await env.ready();
 
-    const combined = await env.runtime.send({ ...scope, database: zone, array: 'app', execute: 'db.object.read',
+    const combined = await env.runtime.execute({ ...scope, database: zone, array: 'app', execute: 'db.object.read',
         filter: { query: { type: { $in: ['A', 1, 'TYPE1'] } }, limit: 0 } });
     assert.equal(combined.success, true);
     assert.equal(combined.object.length, 1, 'array membership finds the combined object');
@@ -354,7 +354,7 @@ test('grouped RRsets preserve shared TTL and pass per-record metadata to routing
     const selected = await env.dns.resolve(question, { address: '192.0.2.30' });
     assert.deepEqual(selected.answers.map(record => record.data), ['192.0.2.20']);
 
-    const duplicate = await env.runtime.send({
+    const duplicate = await env.runtime.execute({
         execute: 'db.object.create', organizationId: env.server.organizationId,
         storage: 'dns', database: zone, array: 'api',
         object: { type: 'A', ttl: 60, records: [{ data: '192.0.2.40' }] }
