@@ -1315,71 +1315,6 @@ function createResolver(server, config) {
         if (config.recordLayout === 'zone') return zoneRecords(read);
     }
 
-    async function readRouteRows(zone, domain, code) {
-        const types = [...new Set([...aliasesFor(code), '*'])];
-        const layout = config.recordLayout;
-        if (layout === 'zone') {
-            const type = { $in: types };
-            const query = { $or: ['domain', 'name', 'hostname'].map(field => ({ [field]: domain, type })) };
-            return read('object', { database: zone, array: 'records', filter: { query, limit: 0 } });
-        }
-        if (layout === 'hostname-type' || layout === 'hostname') {
-            const arrays = [...new Set([typeArray(code), '*'])];
-            const scope = layout === 'hostname-type'
-                ? { database: zone, hostname: relativeOwner(zone, domain) }
-                : { database: domain };
-            const rows = await Promise.all(arrays.map(async array => ({
-                array,
-                rows: await read('object', { ...scope, array, filter: { limit: 0 } })
-            })));
-            return rows.flatMap(({ array, rows }) => rows.map(row => ({ type: array, ...row })));
-        }
-        const query = { type: { $in: types } };
-        return read('object', {
-            database: zone,
-            array: relativeOwner(zone, domain),
-            filter: { query, limit: 0 }
-        });
-    }
-
-    function routeDomainMatches(record, domain, zone) {
-        const value = record.domain ?? record.hostname ?? record.name;
-        if (value === undefined) return true;
-        if (typeof value !== 'string') return false;
-        if (value === '@') return domain === zone;
-        const normalized = normalizeName(value);
-        const absolute = normalized.includes('.') || normalized === '.'
-            ? normalized : absoluteOwner(zone, normalized);
-        return absolute === domain;
-    }
-
-    async function findRecordRoute(question) {
-        const code = question.typeCode ?? typeCode(question.type);
-        if (question.version || question.opcode || question.class !== undefined && question.class !== 1 ||
-            !isDataType(code) && code !== 255) return { matched: false };
-        const name = normalizeName(question.name);
-        const storage = createStorage() ?? hostnameRecords(read, config.recordLayout === 'hostname-type');
-        const zones = await storage.discover(name);
-        for (const zone of zones) {
-            const path = suffixes(name);
-            const zoneIndex = path.indexOf(zone);
-            const domains = [name];
-            for (let i = 1; i <= zoneIndex; i++) domains.push(path[i] === '.' ? '*' : `*.${path[i]}`);
-            for (const domain of [...new Set(domains)]) {
-                const rows = await readRouteRows(zone, domain, code);
-                const candidates = rows.flatMap(row => Array.isArray(row.records)
-                    ? row.records.map(value => ({ ...row, ...value, type: row.type ?? value.type })) : [row])
-                    .filter(row => routeDomainMatches(row, domain, zone));
-                const exact = candidates.filter(row => (Array.isArray(row.type) ? row.type : [row.type])
-                    .some(value => value !== '*' && typeCode(value) === code));
-                if (exact.length) return { matched: true, route: exact.find(row => row.udp)?.udp };
-                const wildcard = candidates.filter(row => (Array.isArray(row.type) ? row.type : [row.type]).includes('*'));
-                if (wildcard.length) return { matched: true, route: wildcard.find(row => row.udp)?.udp };
-            }
-        }
-        return { matched: false };
-    }
-
     async function negative(records, zone, answers, rcode) {
         const [soa] = await records.rrset(zone, zone, 6);
         if (!soa) return { rcode: 2 };
@@ -1480,108 +1415,10 @@ function createResolver(server, config) {
         return { rcode: 2 };
     }
 
-    resolve.route = findRecordRoute;
     return resolve;
 }
 
-function findUpstream(settings, name) {
-    const routes = [];
-    const add = (source, keyed = false) => {
-        if (Array.isArray(source)) {
-            for (const route of source) if (route && typeof route === 'object') routes.push(route);
-        } else if (source && typeof source === 'object') {
-            if (source.host && source.transport) routes.push(source);
-            else if (keyed) {
-                for (const [domain, route] of Object.entries(source))
-                    if (route && typeof route === 'object') routes.push({ domain, ...route });
-            }
-        }
-    };
-    add(settings?.routes, true);
-    add(settings?.upstreams, true);
-    add(settings?.domains, true);
-    add(settings?.resolution, true);
-    if (settings?.upstream && typeof settings.upstream === 'object') add(settings.upstream, true);
-    const queryName = normalizeName(name);
-    return routes
-        .map(route => {
-            const rawDomain = route.domain ?? route.zone ?? route.name ?? route.hostname;
-            const upstream = route.udp && typeof route.udp === 'object' ? { ...route, ...route.udp } : route;
-            return { route: { ...upstream, transport: upstream.transport ?? (route.udp ? 'udp' : upstream.type) },
-                domain: typeof rawDomain === 'string' && rawDomain.trim() ? normalizeName(rawDomain) : '' };
-        })
-        .filter(({ route, domain }) => route.transport === 'udp' && route.host && domain &&
-            (queryName === domain || queryName.endsWith(`.${domain}`)))
-        .sort((a, b) => b.domain.length - a.domain.length)[0]?.route;
-}
-
-function tcpUpstream({ host, port, message, timeout }) {
-    return new Promise((resolve, reject) => {
-        const socket = net.connect({ host, port });
-        let settled = false;
-        let data = Buffer.alloc(0);
-        const finish = (error, response) => {
-            if (settled) return;
-            settled = true;
-            socket.destroy();
-            if (error) reject(error);
-            else resolve(response);
-        };
-        socket.setTimeout(timeout, () => finish(Object.assign(new Error('DNS upstream TCP request timed out.'), { code: 'ETIMEDOUT' })));
-        socket.once('error', error => finish(error));
-        socket.once('connect', () => {
-            const frame = Buffer.allocUnsafe(message.length + 2);
-            frame.writeUInt16BE(message.length, 0);
-            message.copy(frame, 2);
-            socket.write(frame);
-        });
-        socket.on('data', chunk => {
-            data = Buffer.concat([data, chunk]);
-            if (data.length < 2) return;
-            const length = data.readUInt16BE(0);
-            if (data.length >= length + 2) finish(null, data.subarray(2, length + 2));
-        });
-        socket.once('end', () => {
-            if (!settled) finish(new Error('DNS upstream TCP connection ended before a full response.'));
-        });
-    });
-}
-
-function validateUpstreamResponse(message, question) {
-    const response = decodeMessage(message);
-    const matched = response.questions.length === 1 &&
-        response.questions[0].name === normalizeName(question.name) &&
-        response.questions[0].typeCode === question.typeCode &&
-        response.questions[0].class === question.class;
-    if (!(response.flags & 0x8000) || response.id !== question.id || !matched)
-        throw Error('DNS upstream returned a response for a different transaction or question');
-    return response;
-}
-
-function encodeUpstreamTruncation(question, response, config) {
-    return encode(question, {
-        answers: response.answers,
-        authorities: response.authorities,
-        additionals: response.additionals.filter(record => typeCode(record.type) !== 41),
-        rcode: response.flags & 15,
-        aa: Boolean(response.flags & 0x0400),
-        ra: Boolean(response.flags & 0x0080),
-        transport: 'udp',
-        serverUdpSize: config.maxUdpSize
-    });
-}
-
-function upstreamDestinations(route) {
-    const entries = Array.isArray(route) ? route : [route];
-    return entries.flatMap(entry => {
-        if (!entry || typeof entry !== 'object') return [];
-        if (Array.isArray(entry.servers)) return entry.servers.map(server => ({ ...entry, ...server, servers: undefined }));
-        if (Array.isArray(entry.host)) return entry.host.map(host => ({ ...entry, host }));
-        return [entry];
-    }).filter(destination => typeof destination?.host === 'string' && destination.host);
-}
-
-function createResponder(resolve, config, onError, routeForQuery, sendUdp) {
+function createResponder(resolve, config, onError) {
     return async (buffer, transport, remote) => {
         if (buffer.length < 2 || (buffer.length >= 4 && (buffer[2] & 128))) return;
         const settings = { transport, serverUdpSize: config.maxUdpSize };
@@ -1595,30 +1432,6 @@ function createResponder(resolve, config, onError, routeForQuery, sendUdp) {
 
         }
         try {
-            const route = await routeForQuery(question);
-            if (route) {
-                let upstream;
-                let response;
-                let lastError;
-                for (const destination of upstreamDestinations(route)) {
-                    const timeout = Number(destination.timeout ?? route.timeout ?? config.upstreamTimeout ?? 3000);
-                    const host = destination.host;
-                    const port = Number(destination.port ?? route.port ?? 53);
-                    try {
-                        upstream = await sendUdp({ host, port, message: buffer, timeout });
-                        response = validateUpstreamResponse(upstream, question);
-                        if (response.flags & 0x0200) {
-                            upstream = await tcpUpstream({ host, port, message: buffer, timeout });
-                            response = validateUpstreamResponse(upstream, question);
-                        }
-                        break;
-                    } catch (error) { lastError = error; }
-                }
-                if (!response) throw lastError ?? Error('DNS UDP route has no valid upstream destination');
-                if (transport !== 'tcp' && upstream.length > Math.min(config.maxUdpSize, question.udpSize ?? 512))
-                    return encodeUpstreamTruncation(question, response, config);
-                return upstream;
-            }
             const result = await resolve(question, remote);
             for (const section of ['answers', 'authorities', 'additionals']) {
                 if (result[section]) result[section] = result[section].map(rr => rr.ttl === undefined
@@ -1738,18 +1551,7 @@ export async function DNS(server) {
             return result;
         } catch (error) { onError(error); return { rcode: 2 }; }
     };
-    const routeForQuery = async question => {
-        const recordRoute = await lookup.route(question);
-        if (recordRoute.matched) return recordRoute.route;
-        const databaseConfig = await server.config?.query?.('dns');
-        return findUpstream({ ...config, ...databaseConfig }, question.name);
-    };
-    const respond = createResponder(resolve, config, onError, routeForQuery,
-        options => {
-            if (typeof server.udp?.send !== 'function')
-                throw Error('[@cocreate/dns] UDP forwarding requires CoCreate UDP or a compatible send implementation.');
-            return server.udp.send(options);
-        });
+    const respond = createResponder(resolve, config, onError);
     const listeners = [];
     const connections = new Set();
     const registeredTcpHandlers = new WeakSet();

@@ -222,31 +222,6 @@ DNS is enabled by default; set `server.isDNS = false` or `dns.enabled = false` t
 
 `addresses` accepts one IP address or a list; `address` is accepted as an alias. Dual-stack address lists use a dual-stack wildcard listener. `platformOrganizationId` selects the organization that owns DNS data and defaults to the server organization. Local DNS config is merged with `server.config.query('dns')`, whose returned values take precedence. `defaultTTL` is used only when a record has no TTL; an explicit value of zero is retained. `maxUdpSize` controls the advertised UDP response size and must be from 512 through 65507 bytes.
 
-### Record-level upstream forwarding
-
-DNS records may declare an upstream UDP destination. The record's `domain` can name an exact owner or a wildcard owner such as `*.example.com`. The wildcard `type: '*'` is an internal matching rule and is never emitted as a DNS protocol type.
-
-```js
-[
-  { domain: 'example.com', type: 'A', value: '192.0.2.10' },
-  { domain: 'example.com', type: 'MX', udp: { host: '192.0.2.20', port: 53 } },
-  { domain: 'example.com', type: '*', udp: { host: '192.0.2.30', port: 53 } }
-]
-```
-
-For the same matched domain, an exact type record takes precedence over `'*'`. An exact local record without `udp` therefore continues through local resolution; an exact upstream record forwards that type; and `'*'` forwards types with no exact record. DNS checks more specific exact or wildcard owners before parent domains. Records without `udp` stay on the existing authoritative resolver path.
-
-A record can provide an ordered list of UDP destinations to support fallback between upstreams:
-
-```js
-{ domain: 'external.test', type: '*', udp: [
-  { host: '192.0.2.53', port: 53 },
-  { host: '192.0.2.54', port: 53, timeout: 2000 }
-] }
-```
-
-DNS sends the original query datagram through `server.udp.send()`, validates the transaction ID and question, and retries truncated upstream replies over TCP. It returns a fitting UDP reply unchanged and applies DNS truncation rules when the response exceeds the request's size limit.
-
 ### Use CoCreate DNS with another database
 
 The initializer depends on the `server.db.execute` interface, not on a concrete database class. To use another database, provide an adapter that translates DNS's read envelopes into that database's queries and maps its results into the expected response shape. With the default `hostname-records` layout, the adapter handles `db.database.read` responses as `{ success, database }`, `db.object.read` as `{ success, object }`, and `db.array.read` as `{ success, array }`. Keep the ordinary CoCreateDB hierarchy and query semantics, or provide a compatible mapping for them.
@@ -327,7 +302,7 @@ DNS_COMPARE_RUNS=3 npm run benchmark:hierarchy
 DNS_LOAD_WORKERS=2 npm run benchmark:workers
 ```
 
-The tests use an isolated CoCreateDB runtime and loopback IPv4/IPv6 UDP and TCP sockets. They cover the supported storage layouts, combined/scalar/numeric types, structured and raw RDATA, zone delegation, CNAME/DNAME, wildcard names and record types, selective upstream forwarding, EDNS, truncation, listener lifecycle, and `dig` interoperability when available. The benchmark runners are comparative local tools; the worker harness starts independent DNS processes and databases and does not measure shared-database replication.
+The tests use an isolated CoCreateDB runtime and loopback IPv4/IPv6 UDP and TCP sockets. They cover the supported storage layouts, combined/scalar/numeric types, structured and raw RDATA, zone delegation, CNAME/DNAME, wildcard names and record types, EDNS, truncation, listener lifecycle, and `dig` interoperability when available. The benchmark runners are comparative local tools; the worker harness starts independent DNS processes and databases and does not measure shared-database replication.
 
 ## License
 

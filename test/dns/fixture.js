@@ -45,7 +45,6 @@ export async function fixture(addresses = ['127.0.0.1', '::1'], recordLayout = '
         socket.once('close', () => { delete this[port]; });
         return socket;
     } };
-    server.udp.send = async () => { throw new Error('No upstream UDP transport configured in DNS fixture'); };
     server.tcp = { createServer(port, secure, options) {
         const socket = options?.raw ? net.createServer() : net.createServer(options);
         socket.secure = secure;

@@ -394,59 +394,14 @@ test('DNS initializes listeners by default and honors an explicit disabled prope
     await assert.rejects(tcp(disabled.port, [query('app.example.test')]), { code: 'ECONNREFUSED' });
 });
 
-test('forwards configured upstream DNS queries over UDP and validates the matching response', async t => {
+test('DNS resolves locally without per-question routing configuration', async t => {
     const env = await fixture(['127.0.0.1']);
     t.after(env.close);
-    const request = query('www.external.test');
-    const decoded = decode(request);
-    const upstream = encode(decoded, { answers: [rr(decoded.name, 'A', '192.0.2.77')], ra: true });
-    let sent;
-    env.server.config.query = async type => type === 'dns' ? {
-        routes: [{ domain: 'external.test', transport: 'udp', host: '192.0.2.53', port: 5353 }]
-    } : {};
-    env.server.udp.send = async options => {
-        sent = options;
-        return upstream;
-    };
-
-    const response = await udp(env.port, request);
-    assert.equal(sent.host, '192.0.2.53');
-    assert.equal(sent.port, 5353);
-    assert.deepEqual(sent.message, request);
-    assert.deepEqual(decodeMessage(response).answers.map(record => record.data), ['192.0.2.77']);
-});
-
-test('DNS records route exact types before wildcard types and keep local records local', async t => {
-    const env = await fixture(['127.0.0.1']);
-    t.after(env.close);
-    await env.put(zone, [
-        rr(zone, 'SOA', soa), rr(zone, 'NS', 'ns.example.test'),
-        { domain: 'route.example.test', type: 'A', value: '192.0.2.10' },
-        { domain: 'route.example.test', type: 'MX', udp: [
-            { host: '192.0.2.20', port: 53 },
-            { host: '192.0.2.21', port: 53 }
-        ] },
-        { domain: 'route.example.test', type: '*', udp: { host: '192.0.2.30', port: 53 } }
-    ]);
+    await env.put(zone, [rr(zone, 'SOA', soa), rr('app.example.test', 'A', '192.0.2.10')]);
     await env.ready();
-    const forwarded = [];
-    env.server.udp.send = async ({ host, port, message }) => {
-        forwarded.push({ host, port });
-        if (host === '192.0.2.20') throw new Error('first upstream unavailable');
-        return encode(decode(message), { ra: true });
-    };
-
-    const local = decodeMessage(await udp(env.port, query('route.example.test', 1)));
-    assert.deepEqual(local.answers.map(record => record.data), ['192.0.2.10']);
-    assert.deepEqual(forwarded, []);
-
-    await udp(env.port, query('route.example.test', 15));
-    await udp(env.port, query('route.example.test', 28));
-    assert.deepEqual(forwarded, [
-        { host: '192.0.2.20', port: 53 },
-        { host: '192.0.2.21', port: 53 },
-        { host: '192.0.2.30', port: 53 }
-    ]);
+    env.server.config.query = async () => { throw new Error('Unexpected per-question configuration query'); };
+    const response = decodeMessage(await udp(env.port, query('app.example.test')));
+    assert.deepEqual(response.answers.map(record => record.data), ['192.0.2.10']);
 });
 
 test('dynamic DNS state withdraws and restores the node address without stopping resolution', async t => {
